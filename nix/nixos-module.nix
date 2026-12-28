@@ -37,8 +37,14 @@ let
 
   tenantSubmodule = lib.types.submodule {
     options = {
+      enrollmentSlot = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Permit one SSH-only device to enroll for this hardware slot.";
+      };
       passwordHashFile = lib.mkOption {
-        type = lib.types.path;
+        type = lib.types.nullOr lib.types.path;
+        default = null;
         description = ''
           Path on the running NixOS host to the Argon2id PHC-format password
           hash for this tenant's guests. Typically provisioned via sops-nix /
@@ -86,10 +92,17 @@ let
   };
 
   moshTenants = lib.filterAttrs (_: t: t.moshPorts != null) cfg.tenants;
+  legacyTenants = lib.filterAttrs (_: t: t.enrollmentSlot == null) cfg.tenants;
+  rack = lib.filterAttrs (_: t: t.enrollmentSlot != null) cfg.tenants;
+  slots = map (t: t.enrollmentSlot) (builtins.attrValues rack);
+  rackEnabled = rack != { };
+  label = s: builtins.match "[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?" s != null;
 
   tenantsAuthorizedKeysJson = pkgs.writeText "tuntun-tenants.json" (
     builtins.toJSON (
-      builtins.mapAttrs (_: t: { inherit (t) authorizedKeys moshPorts; }) cfg.tenants
+      builtins.mapAttrs (_: t: { inherit (t) authorizedKeys moshPorts; }
+        // lib.optionalAttrs (t.enrollmentSlot != null) { inherit (t) enrollmentSlot; }
+      ) cfg.tenants
     )
   );
 
@@ -177,7 +190,7 @@ let
       lib.concatMapStrings (k: ''
         emit_static ${lib.escapeShellArg tName} ${lib.escapeShellArg k}
       '') t.authorizedKeys
-    ) cfg.tenants)}
+    ) legacyTenants)}
 
     ${lib.concatStrings (lib.mapAttrsToList (tName: _: ''
       bless=${lib.escapeShellArg "${cfg.stateDir}/tenants/${tName}/bless.keys"}
@@ -188,7 +201,7 @@ let
           printf 'command="${serverPkg}/bin/tuntun-server --config ${configToml} tcp-forward ${tName}",no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-user-rc %s\n' "$line"
         done < "$bless"
       fi
-    '') cfg.tenants)}
+    '') legacyTenants)}
   '';
 
   # OpenSSH refuses to invoke an AuthorizedKeysCommand whose realpath
@@ -299,6 +312,11 @@ in
     };
 
     ssh = {
+      rackOperatorKey = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Bare Ed25519 public key for the restricted rack pin and connect commands.";
+      };
       enable = lib.mkOption {
         type = lib.types.bool;
         default = true;
@@ -333,7 +351,20 @@ in
         assertion = cfg.tenants != { };
         message = "services.tuntun-server: at least one tenant must be defined.";
       }
-    ] ++ lib.mapAttrsToList (tName: t: {
+      {
+        assertion = if rackEnabled then
+          cfg.ssh.enable && cfg.ssh.rackOperatorKey != null &&
+          builtins.match "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}" cfg.ssh.rackOperatorKey != null
+          && lib.unique slots == slots
+          else cfg.ssh.rackOperatorKey == null;
+        message = "The rack needs unique slots and a dedicated bastion operator public key. Configure them together.";
+      }
+    ] ++ lib.mapAttrsToList (name: t: {
+      assertion = if t.enrollmentSlot == null then t.passwordHashFile != null
+        else label name && label t.enrollmentSlot && t.passwordHashFile == null
+          && t.authorizedKeys == [ ] && t.moshPorts == null;
+      message = "Tenant ${name} needs a password hash or a distinct SSH-only enrollment slot.";
+    }) cfg.tenants ++ lib.mapAttrsToList (tName: t: {
       assertion = 60000 <= t.moshPorts.from && t.moshPorts.from <= t.moshPorts.to
         && t.moshPorts.to <= 61000;
       message = "services.tuntun-server.tenants.${tName}.moshPorts must be a non-empty range within 60000-61000.";
@@ -422,7 +453,7 @@ in
           "server-signing-key:${cfg.serverSigningKeyFile}"
         ] ++ (lib.mapAttrsToList
           (tName: t: "tenant-password-${tName}:${t.passwordHashFile}")
-          cfg.tenants);
+          legacyTenants);
 
         # Allow binding to 80/443 + the tunnel port.
         AmbientCapabilities = [ "CAP_NET_BIND_SERVICE" ];
@@ -432,6 +463,15 @@ in
 
     # Make `caddy` available on the system PATH so tuntun-server can spawn it.
     environment.systemPackages = [ pkgs.caddy serverPkg ];
+    environment.etc = lib.mkIf rackEnabled {
+      "tuntun/server.toml".source = configToml;
+      "tuntun/rack-keys" = {
+        mode = "0444";
+        text = ''
+          restrict,command="${serverPkg}/bin/tuntun-server --config ${configToml} rack-access" ${cfg.ssh.rackOperatorKey}
+        '';
+      };
+    };
 
     # SSH bastion side-car. We attach to the existing `services.openssh`
     # instance via `ports` and a `Match LocalPort` block — running a second
@@ -444,7 +484,7 @@ in
       ports = [ 22 cfg.ssh.bastionPort ];
       extraConfig = ''
         Match LocalPort ${toString cfg.ssh.bastionPort} User tuntun
-            AuthorizedKeysFile none
+            AuthorizedKeysFile ${if rackEnabled then "/etc/tuntun/rack-keys" else "none"}
             AuthorizedKeysCommand ${bastionAuthorizedKeysCommandPath}
             AuthorizedKeysCommandUser tuntun
             PasswordAuthentication no

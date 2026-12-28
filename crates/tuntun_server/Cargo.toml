@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-rust-version.workspace = true
+rust-version = "1.89" # std::fs::File::try_lock for cross-process enrollment
 description = "tuntun server daemon: tunnel acceptor, Caddy supervisor, auth endpoint."
 
 [[bin]]

@@ -33,6 +33,9 @@ pub struct TenantsFile(pub BTreeMap<String, TenantsFileEntry>);
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct TenantsFileEntry {
+    /// Explicit opt-in. Normal tenants can never be claimed via enrollment.
+    #[serde(rename = "enrollmentSlot", default)]
+    pub enrollment_slot: Option<tuntun_core::enrollment::Slot>,
     #[serde(rename = "authorizedKeys", default)]
     pub authorized_keys: Vec<String>,
     /// Public UDP ports relayed to this tenant's `mosh-server`, if any.
@@ -83,6 +86,16 @@ impl<'de> Deserialize<'de> for MoshPortRange {
 }
 
 impl TenantsFile {
+    pub fn tenant(&self, tenant: &TenantId) -> Result<&TenantsFileEntry> {
+        let entry = self.0.get(tenant.as_str()).context("tenant is not configured")?;
+        anyhow::ensure!(
+            entry.enrollment_slot.is_none()
+                || (entry.authorized_keys.is_empty() && entry.mosh_ports.is_none()),
+            "an enrollment slot cannot also grant static tunnel or UDP access"
+        );
+        Ok(entry)
+    }
+
     /// Every tenant's mosh range. Overlaps are refused here because two
     /// tenants cannot both own a UDP port.
     pub fn mosh_ranges(&self) -> Result<Vec<(TenantId, MoshPortRange)>> {
@@ -126,7 +139,15 @@ impl ServerConfig {
             .with_context(|| {
                 format!("parse tenants file {} as JSON", self.tenants_file.display())
             })?;
-        Ok(TenantsFile(parsed))
+        let tenants = TenantsFile(parsed);
+        let mut slots = std::collections::BTreeSet::new();
+        for name in tenants.0.keys() {
+            let tenant = TenantId::new(name.clone()).context("invalid configured tenant")?;
+            if let Some(slot) = &tenants.tenant(&tenant)?.enrollment_slot {
+                anyhow::ensure!(slots.insert(slot), "two tenants share one hardware slot");
+            }
+        }
+        Ok(tenants)
     }
 }
 

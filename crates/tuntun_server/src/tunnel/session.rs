@@ -43,7 +43,7 @@ use tuntun_caddy::{
     AuthEndpointConfig, AuthPolicy as CaddyAuthPolicy, CaddyInput, GlobalConfig, LoginSiteConfig,
     ServiceSite,
 };
-use tuntun_core::{Ed25519PublicKey, Fqdn, Nonce, ProjectId, ServiceName, ServicePort, TenantId};
+use tuntun_core::{Ed25519PublicKey, Fqdn, Nonce, ProjectId, ServiceName, ServicePort, TenantId, TunnelClientId};
 use tuntun_proto::{
     encode_frame, AuthChallengeFrame, AuthPolicy as ProtoAuthPolicy, AuthResultFrame,
     BlessKeyAckFrame, BlessingEntry, BlessingsListFrame, ControlFrame, FrameBuffer, PongFrame,
@@ -52,6 +52,7 @@ use tuntun_proto::{
 
 use crate::caddy_supervisor::CaddySupervisor;
 use crate::config::{ServerConfig, TenantsFileEntry};
+use crate::enrollment::{self, Decision};
 use crate::registry::{ClientRecord, ProjectRecord, Registry, ServiceRecord};
 use crate::tls::TlsAcceptorHandle;
 use crate::tunnel::per_service_listener::{
@@ -216,15 +217,10 @@ pub async fn handle_connection(
     write_frame(&mut control, &challenge).await?;
 
     let response = read_one_frame(&mut control, &mut control_inbox).await?;
-    let ControlFrame::AuthResponse(response) = response else {
-        return Err(anyhow!("expected AuthResponse, got {response:?}"));
-    };
-
-    let authorized_keys = load_tenant_authorized_keys(&config, &tenant).await?;
-    let verify_result =
-        verify_tunnel_signature(&authorized_keys, &nonce, &tenant, &response.signature);
-
-    let auth_ok = verify_result.is_ok();
+    let tenants = config.load_tenants().await.context("load tunnel policy")?;
+    let entry = tenants.tenant(&tenant)?;
+    let machine = entry.enrollment_slot.is_some();
+    let auth_ok = authorize(&config, entry, &tenant, &client_id, nonce, response).await?;
     let result_frame = ControlFrame::AuthResult(AuthResultFrame {
         ok: auth_ok,
         message: if auth_ok {
@@ -245,6 +241,7 @@ pub async fn handle_connection(
     // 6. Register frame.
     let register_frame = read_one_frame(&mut control, &mut control_inbox).await?;
     if register_frame == ControlFrame::ControlOnly {
+        anyhow::ensure!(!machine, "machine tunnels cannot manage the bastion");
         write_frame(
             &mut control,
             &ControlFrame::Registered(RegisteredFrame::default()),
@@ -260,12 +257,15 @@ pub async fn handle_connection(
             tx,
             tenant,
             config.state_dir.clone(),
+            false,
         )
         .await;
     }
     let ControlFrame::Register(register) = register_frame else {
         return Err(anyhow!("expected Register, got {register_frame:?}"));
     };
+    anyhow::ensure!(!machine || register.projects.is_empty(),
+        "enrolled machines permit only reverse SSH");
 
     // Allocate ports and build records.
     let mut allocations: Vec<ServiceAllocation> = Vec::new();
@@ -377,6 +377,9 @@ pub async fn handle_connection(
         let config_reload = config.clone();
         let registry_reload = registry.clone();
         let _reload = AbortOnDropHandle::new(tokio::spawn(async move {
+            if machine {
+                return;
+            }
             if let Err(error) =
                 render_and_reload_caddy(&supervisor_reload, &config_reload, &registry_reload).await
             {
@@ -385,7 +388,7 @@ pub async fn handle_connection(
         }));
         tokio::select! {
             result = control_loop(&mut control, &mut control_inbox, control_rx,
-                control_tx, tenant, config.state_dir.clone()) => result,
+                control_tx, tenant, config.state_dir.clone(), machine) => result,
             () = client_record.cancelled.cancelled() => Ok(()),
             result = tasks.join_next() => {
                 result.context("session task set unexpectedly empty")?
@@ -397,6 +400,9 @@ pub async fn handle_connection(
     .await;
     tasks.shutdown().await;
     registry.drop_client(&client_record).await;
+    if machine {
+        return result;
+    }
     if let Err(error) = render_and_reload_caddy(&supervisor, &config, &registry).await {
         tracing::error!(error = ?error, client_id = %client_id, "Caddy cleanup failed");
     }
@@ -508,6 +514,7 @@ async fn control_loop<S>(
     control_tx: mpsc::Sender<ControlFrame>,
     tenant: TenantId,
     state_dir: std::path::PathBuf,
+    machine: bool,
 ) -> Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -538,6 +545,9 @@ where
                     Some(ControlFrame::Deregister(_)) => {
                         tracing::info!("client deregister received");
                         return Ok(());
+                    }
+                    Some(ControlFrame::BlessKey(_) | ControlFrame::UnblessKey(_) | ControlFrame::ListBlessings(_)) if machine => {
+                        return Err(anyhow!("machine tunnels cannot manage the bastion"));
                     }
                     Some(ControlFrame::BlessKey(req)) => {
                         let ack = match append_blessed_key(&state_dir, &tenant, &req).await {
@@ -877,19 +887,39 @@ where
     .context("control write timed out")?
 }
 
-async fn load_tenant_authorized_keys(
+async fn authorize(
     cfg: &ServerConfig,
+    entry: &TenantsFileEntry,
     tenant: &TenantId,
-) -> Result<Vec<Ed25519PublicKey>> {
-    let tenants = cfg
-        .load_tenants()
-        .await
-        .with_context(|| format!("load tenants for {tenant}"))?;
-    let entry: &TenantsFileEntry = tenants
-        .0
-        .get(tenant.as_str())
-        .ok_or_else(|| anyhow!("tenant {tenant} not configured"))?;
-
+    client: &TunnelClientId,
+    nonce: Nonce,
+    response: ControlFrame,
+) -> Result<bool> {
+    if let Some(slot) = &entry.enrollment_slot {
+        if client.as_str() != format!("laptop-{tenant}") {
+            return Ok(false);
+        }
+        return match response {
+            ControlFrame::EnrollV1(proof) => {
+                let outcome = enrollment::claim(
+                    cfg.state_dir.clone(), tenant.clone(), slot.clone(), nonce, proof,
+                ).await?;
+                tracing::info!(%tenant, %slot, ?outcome, "rack enrollment");
+                Ok(outcome != Decision::Denied)
+            }
+            ControlFrame::AuthResponse(auth) => {
+                let active = enrollment::active(cfg.state_dir.clone(), tenant.clone(), slot.clone()).await?;
+                Ok(active.is_some_and(|node| {
+                    auth.public_key == node.tunnel_key &&
+                    verify_tunnel_signature(&[node.tunnel_key], &nonce, tenant, &auth.signature).is_ok()
+                }))
+            }
+            _ => Ok(false),
+        };
+    }
+    let ControlFrame::AuthResponse(auth) = response else {
+        return Ok(false);
+    };
     let mut out = Vec::with_capacity(entry.authorized_keys.len());
     for line in &entry.authorized_keys {
         let pk = Ed25519PublicKey::from_authorized_keys_line(line)
@@ -898,7 +928,7 @@ async fn load_tenant_authorized_keys(
             .map_err(|e| anyhow!("authorized key for {tenant} not on curve: {e}"))?;
         out.push(pk);
     }
-    Ok(out)
+    Ok(verify_tunnel_signature(&out, &nonce, tenant, &auth.signature).is_ok())
 }
 
 async fn render_and_reload_caddy(
@@ -935,7 +965,10 @@ async fn render_and_reload_caddy(
         .await
         .map_err(|e| anyhow!("load tenants for caddy render: {e:#}"))?;
     let mut login_sites: Vec<LoginSiteConfig> = Vec::with_capacity(tenants.0.len());
-    for tenant_name in tenants.0.keys() {
+    for (tenant_name, entry) in &tenants.0 {
+        if entry.enrollment_slot.is_some() {
+            continue;
+        }
         let fqdn_str = format!("auth.{tenant_name}.{}", cfg.domain);
         let fqdn = Fqdn::new(fqdn_str.clone())
             .map_err(|e| anyhow!("derive login fqdn {fqdn_str}: {e}"))?;

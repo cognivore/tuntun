@@ -26,6 +26,7 @@ mod caddy_supervisor;
 mod commands;
 mod config;
 mod dns_reconciler;
+mod enrollment;
 mod registry;
 mod tls;
 mod tunnel;
@@ -63,6 +64,17 @@ enum Command {
 
     /// Reconcile DNS records once and exit (admin tool).
     ReconcileDns,
+
+    /// Issue a single-use, seven-day invitation to a pipe over trusted admin SSH.
+    /// Replaces a pending invitation. Never replaces an enrolled machine.
+    Invite {
+        tenant: tuntun_core::TenantId,
+        slot: tuntun_core::enrollment::Slot,
+    },
+
+    /// Restricted SSH entry point for an operator of the configured rack.
+    #[command(hide = true)]
+    RackAccess,
 
     /// SSH bastion `ForceCommand` helper. Pipes stdin/stdout through the
     /// running daemon's bastion unix socket to the named tenant's tunnel.
@@ -109,6 +121,10 @@ fn main() -> ExitCode {
             Command::Run => commands::run::run(cli.config.as_deref()).await,
             Command::PrintConfig => commands::print_config::run(cli.config.as_deref()).await,
             Command::ReconcileDns => commands::reconcile_dns::run(cli.config.as_deref()).await,
+            Command::Invite { tenant, slot } => {
+                enrollment::invite(cli.config.as_deref(), &tenant, &slot).await
+            }
+            Command::RackAccess => enrollment::access(cli.config.as_deref()).await,
             Command::TcpForward { tenant } => {
                 commands::tcp_forward::run(cli.config.as_deref(), &tenant).await
             }
