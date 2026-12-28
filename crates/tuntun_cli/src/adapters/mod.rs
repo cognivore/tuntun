@@ -4,5 +4,6 @@
 pub mod clock;
 pub mod fs;
 pub mod http;
+pub mod node;
 pub mod process;
 pub mod secret;

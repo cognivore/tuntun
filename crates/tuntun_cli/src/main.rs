@@ -26,6 +26,7 @@ mod adapters;
 mod commands;
 mod config;
 mod nix_eval;
+mod node;
 mod tls;
 mod tunnel;
 
@@ -82,6 +83,13 @@ enum Command {
     /// Run the long-running tunnel daemon (foreground). Normally launched by
     /// launchd / systemd-user, but useful for debugging.
     Daemon,
+
+    /// Serve only reverse SSH for a systemd-managed NixOS node.
+    Node {
+        /// If a USB invitation exists, enroll once and exit after confirmation.
+        #[arg(long)]
+        enroll: Option<tuntun_core::enrollment::Slot>,
+    },
 
     /// Tail the daemon logs.
     Logs {
@@ -172,6 +180,9 @@ fn main() -> ExitCode {
             }
             Command::Status => commands::status::run(cli.config.as_deref()).await,
             Command::Daemon => commands::daemon::run(cli.config.as_deref()).await,
+            Command::Node { enroll } => {
+                node::run(cli.config.as_deref(), enroll, &adapters::node::NodeCredentials::systemd()?).await
+            }
             Command::Logs { lines } => commands::logs::run(cli.config.as_deref(), lines).await,
             Command::Login { tenant } => {
                 commands::login::run(cli.config.as_deref(), tenant.as_deref()).await

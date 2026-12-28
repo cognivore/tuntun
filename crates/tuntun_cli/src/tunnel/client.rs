@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use ed25519_dalek::pkcs8::DecodePrivateKey;
-use ed25519_dalek::{Signature, Signer as _, SigningKey};
+use ed25519_dalek::SigningKey;
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
 use tokio::sync::{Mutex, Notify};
@@ -23,19 +23,19 @@ use tuntun_config::ProjectSpec;
 use tuntun_proto::heartbeat::Heartbeat;
 use yamux::{Config as YamuxConfig, Connection as YamuxConnection, Mode};
 
-use tuntun_auth::tunnel_auth::build_challenge_message;
 use tuntun_core::{
-    Ed25519PublicKey, Ed25519Signature, Fingerprint, LocalPort, MoshPort, ProjectId, SecretKey,
+    Fingerprint, LocalPort, MoshPort, ProjectId, SecretKey,
     SecretPort, ServiceName, TenantId, TunnelClientId,
 };
 use tuntun_proto::{
-    encode_datagram, encode_frame, AuthResponseFrame, BuiltinService, ControlFrame, DatagramBuffer,
+    encode_datagram, encode_frame, BuiltinService, ControlFrame, DatagramBuffer,
     FrameBuffer, HelloFrame, ProjectRegistration, RegisterFrame, ServiceRegistration,
     MAX_DATAGRAM_LEN, PROTOCOL_VERSION,
 };
 
 use crate::adapters::secret::RageveilSecrets;
 use crate::config::DaemonConfig;
+use crate::node::Identity;
 use crate::tls::build_pinned_client_config;
 use crate::tunnel::reconnect::BackoffState;
 
@@ -126,6 +126,10 @@ impl TunnelClient {
         ensure_state_dir(&self.state_dir).await?;
 
         let signing_key = self.load_signing_key().await?;
+        self.serve(Identity::Desktop(signing_key)).await
+    }
+
+    pub async fn serve(&self, identity: Identity) -> Result<()> {
         let fingerprint = Fingerprint::from_hex(&self.config.server_pubkey_fingerprint)
             .map_err(|e| anyhow!("parse server fingerprint: {e}"))?;
         let tls_config = Arc::new(build_pinned_client_config(fingerprint));
@@ -135,9 +139,14 @@ impl TunnelClient {
             .map_err(|e| anyhow!("invalid default_tenant: {e}"))?;
 
         let mut backoff = BackoffState::new();
+        if identity.enrollment() {
+            // systemd owns retry and deletion of the on-disk ticket. A lost
+            // reply leaves it in place for the same permanent key to retry.
+            return self.run_session(&identity, &connector, &tenant, &mut backoff).await;
+        }
         loop {
             match self
-                .run_session(&signing_key, &connector, &tenant, &mut backoff)
+                .run_session(&identity, &connector, &tenant, &mut backoff)
                 .await
             {
                 Ok(()) => {
@@ -171,7 +180,7 @@ impl TunnelClient {
 
     async fn run_session(
         &self,
-        signing_key: &SigningKey,
+        identity: &Identity,
         connector: &TlsConnector,
         tenant: &TenantId,
         backoff: &mut BackoffState,
@@ -309,13 +318,7 @@ impl TunnelClient {
             other => return Err(anyhow!("expected AuthChallenge, got {other:?}")),
         };
 
-        // 8. Sign and send AuthResponse.
-        let message = build_challenge_message(&challenge.nonce, tenant);
-        let sig: Signature = signing_key.sign(&message);
-        let response = ControlFrame::AuthResponse(AuthResponseFrame {
-            signature: Ed25519Signature(sig.to_bytes()),
-            public_key: Ed25519PublicKey::from_bytes(signing_key.verifying_key().to_bytes()),
-        });
+        let response = identity.response(&challenge.nonce, tenant);
         write_frame(&mut control, &response).await?;
 
         // 9. Receive AuthResult.
@@ -330,12 +333,18 @@ impl TunnelClient {
             ));
         }
         tracing::info!("tunnel authenticated as {tenant}");
+        if identity.enrollment() {
+            write_frame(&mut control, &ControlFrame::ControlOnly).await?;
+            tracing::info!(%tenant, "gateway confirmed enrollment");
+            return Ok(());
+        }
 
         // 10. Build and send Register.
         // Consume any pending notification BEFORE reading the snapshot. A later
         // change retains a permit and forces another registration.
         let _ = tokio::time::timeout(Duration::ZERO, self.projects_changed.notified()).await;
         let snapshot = self.projects.read().await.clone();
+        anyhow::ensure!(!identity.ssh_only() || snapshot.projects.is_empty(), "node cannot publish projects");
         let (register_frame, routing_seed) = build_register_frame(&snapshot)?;
         let register = ControlFrame::Register(register_frame);
         write_frame(&mut control, &register).await?;
@@ -366,6 +375,7 @@ impl TunnelClient {
                 &mut control_inbox,
                 routing_seed,
                 ssh_local_port,
+                identity.ssh_only(),
                 routing.clone(),
             ) => r,
             result = &mut acceptor => {
@@ -451,6 +461,7 @@ async fn run_control_loop<S>(
     inbox: &mut FrameBuffer,
     local_routing: BTreeMap<(ProjectId, ServiceName), LocalPort>,
     ssh_local_port: LocalPort,
+    ssh_only: bool,
     routing: Arc<Mutex<StreamRouting>>,
 ) -> Result<()>
 where
@@ -474,6 +485,7 @@ where
         };
         match frame {
             ControlFrame::StreamOpen(open) => {
+                anyhow::ensure!(!ssh_only, "node declined a project stream");
                 let key = (open.project.clone(), open.service.clone());
                 if let Some(port) = local_routing.get(&key) {
                     LocalRoute::publish(&routing, open.stream_id, LocalRoute::Tcp(*port)).await?;
@@ -488,7 +500,10 @@ where
             ControlFrame::StreamOpenBuiltin(open) => {
                 let route = match open.kind {
                     BuiltinService::Ssh => LocalRoute::Tcp(ssh_local_port),
-                    BuiltinService::Mosh { port } => LocalRoute::Mosh(port),
+                    BuiltinService::Mosh { port } => {
+                        anyhow::ensure!(!ssh_only, "node declined a UDP stream");
+                        LocalRoute::Mosh(port)
+                    }
                 };
                 LocalRoute::publish(&routing, open.stream_id, route).await?;
                 tracing::debug!(
@@ -682,6 +697,24 @@ where
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn node_accepts_only_local_ssh_even_from_a_pinned_server() -> Result<()> {
+        let (mut control, mut peer) = tokio::io::duplex(4096);
+        let routing = Arc::new(Mutex::new(StreamRouting::default()));
+        let ssh = LocalPort::new(22)?;
+        let udp = BuiltinService::Mosh { port: MoshPort::new(60000)? };
+        for (stream_id, kind) in [(2, BuiltinService::Ssh), (4, udp)] {
+            let open = tuntun_proto::StreamOpenBuiltinFrame { stream_id, kind };
+            write_frame(&mut peer, &ControlFrame::StreamOpenBuiltin(open)).await?;
+        }
+        let error = run_control_loop(
+            &mut control, &mut FrameBuffer::new(), BTreeMap::new(), ssh, true, routing.clone()
+        ).await.expect_err("node must reject UDP");
+        assert!(error.to_string().contains("declined a UDP stream"));
+        assert_eq!(routing.lock().await.map, BTreeMap::from([(2, LocalRoute::Tcp(ssh))]));
+        Ok(())
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_silent_peer_is_abandoned_with_heartbeat_evidence() {
         let (mut control, _silent_peer) = tokio::io::duplex(4096);
@@ -692,6 +725,7 @@ mod tests {
                 &mut FrameBuffer::new(),
                 BTreeMap::new(),
                 LocalPort::new(22).expect("SSH port"),
+                false,
                 Arc::new(Mutex::new(StreamRouting::default())),
             ),
         )

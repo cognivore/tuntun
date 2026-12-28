@@ -220,6 +220,7 @@ pub async fn handle_connection(
     let tenants = config.load_tenants().await.context("load tunnel policy")?;
     let entry = tenants.tenant(&tenant)?;
     let machine = entry.enrollment_slot.is_some();
+    let enrolling = matches!(response, ControlFrame::EnrollV1(_));
     let auth_ok = authorize(&config, entry, &tenant, &client_id, nonce, response).await?;
     let result_frame = ControlFrame::AuthResult(AuthResultFrame {
         ok: auth_ok,
@@ -240,6 +241,11 @@ pub async fn handle_connection(
 
     // 6. Register frame.
     let register_frame = read_one_frame(&mut control, &mut control_inbox).await?;
+    if enrolling {
+        // The claim handshake never opens a tunnel or management session.
+        anyhow::ensure!(register_frame == ControlFrame::ControlOnly, "expected end of enrollment");
+        return Ok(());
+    }
     if register_frame == ControlFrame::ControlOnly {
         anyhow::ensure!(!machine, "machine tunnels cannot manage the bastion");
         write_frame(
