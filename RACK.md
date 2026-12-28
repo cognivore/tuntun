@@ -1,39 +1,47 @@
-# SSH enrollment for a laptop rack
+# SSH enrolment for a laptop rack
 
 _AI-generated text by GPT-6. Reasoning effort was unavailable from the harness._
 
-Use the NixOS module in this branch together with Octofleet and the rack subflake in Permanent Vacation. The base `tuntun-aws` configuration has no rack assignments. Deploying that base alone removes rack access. The operator and hardware slots live in the extended configuration.
+Each laptop has one restricted SSH account on the existing gateway. A connection starts its own Tuntun worker. Publishing a compatible worker, adding a laptop or issuing an invitation leaves existing sessions running. The shared Tuntun service, its TLS endpoint and its desktop bastion have their own configuration and lifetime.
 
-- <https://github.com/cognivore/octofleet>
-- <https://github.com/cognivore/permanent-vacation/tree/rack/octofleet/fleet/rack>
+Use the `tuntun-rack` NixOS module with <https://github.com/cognivore/octofleet> and the gateway configuration at <https://github.com/cognivore/permanent-vacation/tree/rack/octofleet/fleet/rack>. The base `tuntun-aws` system alone has no rack accounts. Keep the extended system in service once the rack is enabled.
 
-## What grants access
+## Who can do what
 
-An administrator declares a tenant with `enrollmentSlot` in `services.tuntun-server.tenants`. The slot is unique across the rack. Leave `passwordHashFile` and `moshPorts` unset and `authorizedKeys` empty on these tenants. Keep existing desktop tenants on their own policy. Set `ssh.rackOperatorKey` to a bare Ed25519 public key distinct from any legacy bastion key.
+Declare `services.tuntun-rack.accounts.HOST.slot` and one bare Ed25519 `operatorKey`. Each host and hardware slot must be unique. Optional `issuerKeys` belong to an individual slot. Owners can let someone prepare a USB without sharing a laptop login key, AWS access or provider credentials.
 
-The gateway reconciles one wildcard A record per declared tenant, even while a laptop is offline. A wildcard resolves many names. A rack tenant publishes only SSH. The gateway checks each provider lookup separately, skips ambiguous or failed observations, reports incomplete writes, and does not delete records. Removing a tenant requires a separate review of its DNS entry.
+| Identity on `octo-HOST` | Accepted request | Result |
+| --- | --- | --- |
+| Issuer or operator | `check SLOT` | Confirms eligibility for a pending invitation. No reservation or change. |
+| Issuer or operator | `invite SLOT` | Issues a seven-day invitation or supersedes one that is still pending. Only the USB writer should invoke it. |
+| Operator | `pin HOST` | Returns the enrolled laptop’s SSH host key for `ssh.HOST.DOMAIN`. |
+| Operator | `connect HOST` | Forwards a stream to the laptop’s SSH server through its live route. |
+| Pending invitation or bound device | No remote command | Runs the restricted Tuntun worker for exactly this account. |
 
-A trusted operator runs the USB writer after checking the disk. The writer uses pinned admin SSH to run the gateway's `invite` command as the Tuntun service user. The process refuses terminal output. Its stdout is a private binary pipe carrying `OCTOFLEET-V1 HOST SLOT`, LF, and 32 bytes of random signing-key material. Never run it through a terminal, logging wrapper, shell variable or a file in the checkout. Reissuing a pending invitation invalidates the earlier copy immediately. An active enrollment blocks issuance.
+OpenSSH enforces `restrict` and the forced command on each key. Use key-only authentication. Both `/etc/ssh/authorized_keys.d/%u` and `%h/.ssh/authorized_keys` must be enabled. Keep the account home private with no extra keys, user scripts or interactive access. The owner’s inner SSH connection still needs the separate private key authorised on the laptop. Confirm the host fingerprint against the physical console at commissioning. The gateway is trusted to report the correct pin.
 
-Treat a paired USB as a bearer credential until all its grants are spent or expired. The first holder to claim a slot can bind it. The slot name identifies the intended machine by policy, without proving a laptop's physical identity. The seven-day period starts at issuance on the gateway clock. Use single-slot writes to replace just one pending invitation.
+The host policy comes from `/etc/tuntun-rack/policy.json`. It accepts bounded version 1 records. Run `/etc/tuntun-rack/bin/tuntun-server rack check` to validate it locally. A valid policy alone cannot prove the accounts, keys, network or enrolled routes work. Use the operator’s read-only `octo-flash DIR --check SLOT` before a new installation.
 
-## First contact and recovery
+## From blank stick to live route
 
-1. Octofleet copies one invitation to the encrypted root. It generates a separate random 32-byte device key there. OpenSSH generates the host key on the installed machine.
-2. Systemd supplies the root-owned credential directory under the name `node` and the public hybrid host key under `host`. Directory entries arrive as `node_device` and, during enrollment, `node_ticket`. The node has no admin or DNS credential. See <https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html>.
-3. An unprivileged `tuntun node --enroll SLOT` connects to the configured certificate-pinned TLS endpoint. A normal Tuntun challenge precedes the opt-in `EnrollV1` frame. The invitation signature covers the fresh nonce, tenant, slot, permanent tunnel key and SSH host key. The gateway also verifies possession of the permanent key. These are standard Ed25519 signatures. The invitation itself stays off the tunnel.
-4. The gateway serializes claims and issuance under the same local file lock, flushes the staged public record, renames it and syncs the containing directory before confirming. The state directory must be private, local, persistent and writable by the service user. The server requires Rust 1.89 or newer for `File::try_lock`. See <https://doc.rust-lang.org/std/fs/struct.File.html>.
-5. Only a successful pre-start allows the fixed root cleanup command to remove the invitation. The normal `tuntun node` reconnects using its permanent key. If the reply is lost, an identical binding with fresh proof can retry even after expiry. A different device or SSH key cannot replace it. Offline starts retry under systemd. Later disconnects use the normal client backoff.
-6. The operator's SSH key on the bastion invokes a forced command. `pin HOST` returns one enrolled public host key. `connect HOST` opens its registered SSH stream. No general shell or arbitrary command is accepted there. The inner OpenSSH connection verifies the pin and still needs the laptop's own authorized login key. The gateway is trusted for the pin. Compare with the console fingerprint when commissioning. See <https://man.openbsd.org/ssh_config.5> and <https://man.openbsd.org/sshd.8>.
+1. The writer uses pinned OpenSSH on TCP 22. A successful invitation response is `OCTOFLEET-V1 HOST SLOT`, LF and 32 bytes of private signing material. Keep that response in the writer’s pipe. Never send it to a terminal, shell variable or log. Keep the stick private. Its Wi-Fi passphrase protects the Wi-Fi profile only. Possession of an unclaimed invitation can bind the slot.
+2. The offline installer copies just the chosen invitation to the encrypted root and generates a separate device key. The laptop generates its own SSH host key. Firmware identification helps the person choosing a slot. It supplies no hardware attestation.
+3. On first unlock, systemd provides the device identity, invitation and public host key to an unprivileged client. It uses the pinned Ed25519 gateway host key and a temporary, private SSH identity in its runtime directory. It offers its permanent identity first so it can retry after a lost acknowledgement.
+4. Over the SSH stream Tuntun verifies a fresh challenge, the invitation proof covering this slot, tenant, device key and SSH host key, and possession of the device key. Only the declared pairing can be accepted. The original invitation expires seven days after issue on the gateway clock. A retry with fresh proof for the identical accepted binding can still succeed. A different device cannot take over.
+5. The gateway serialises claims and issuance under an account directory lock. It stages, flushes and atomically renames `/var/lib/tuntun-rack/HOST/.ssh/authorized_keys` and syncs the directory before acknowledging. The file contains the versioned public record and exactly one matching forced-command key. This changes the accepted SSH key from the invitation to the bound device in one publication. Unknown versions, a different slot or a mismatched key stop the operation.
+6. After confirmation the laptop removes its local ticket. A failed claim leaves it for retry. The device opens its long-lived Tuntun session through the same SSH account. A live worker owns the lock for the private `route.sock` and serves multiplexed SSH connections. A second connection cannot displace a healthy owner. The laptop can reconnect without the USB.
 
-## Operating boundaries
+## Deployments, DNS and recovery
 
-The private state files `enrollment-HOST.json` hold public records, including the invitation verification key. Back up this directory with the existing gateway TLS material under restricted access. A stale backup can undo a claim or revive an old invitation. Quarantine questionable state and reconcile owners before restoring service. Missing and unknown record versions never enable login. Do not remove a binding to work around a login problem.
+Preserve the SSH listener, shared server processes, existing account names, homes, host keys, policy version, wire protocol and route socket contract across both sides of a rollout. The `/etc/tuntun-rack` link selects the worker executable for the next login. Running workers continue with the policy they accepted. Do not restart them to add an account. Check established connections and new logins during a test activation. Roll back only to an explicitly verified compatible generation that retains all active accounts. A reboot, revoked access, lost connectivity or loss of the sole gateway can interrupt remote sessions.
 
-For planned retirement, remove the relevant slot from the active gateway policy, switch through a maintenance window and verify its routes are gone. Keep the public record as a tombstone. For a deliberate reinstall with the same name, verify the old laptop has been retired and its local identity cannot reconnect. Have an administrator archive only that tenant's record outside the state directory while the slot remains disabled. Reintroduce the slot and issue a fresh invitation. Changing a normal workload or rebooting requires none of these steps.
+The optional `tuntun-rack-dns.service` runs only on explicit request. It asks the provider for each exact `ssh.HOST.DOMAIN` A record, keeps a single matching answer and creates a missing one with TTL 300. Conflicting answers fail for that name. Review other record types, delegations and ownership before publication. A failed batch can have created some records. Check provider state before retrying. Neither deployment nor rollback deletes DNS.
 
-Deploy the gateway first. Legacy authentication and frame ordinals are preserved. An old gateway cannot accept a new claim. Rolling the gateway back disables the new flow and retains enrollment files for reactivation. The old gateway will continue to serve its configured tenants. Wildcard DNS entries may outlive rollback. Use the admin SSH path independently of the laptop tunnels for all gateway changes.
+- **Lost or expired media before enrolment.** Use the operator configuration for only the affected unclaimed slot with `--renew`. If a stranger may have claimed the slot, verify its state before proceeding.
+- **Failed or uncertain first contact.** Preserve the laptop’s device key and ticket. Retry with that same identity. Check the clock, connectivity, account policy and journal. Do not erase a binding as a troubleshooting shortcut.
+- **Reinstallation or retirement.** Verify ownership, retire the old device, disable that slot and confirm no worker or live route remains. Removing a key alone cannot terminate a running worker. Explicitly authorise any required disconnection. Keep the public record as a tombstone until the owner approves reassignment. Archive only the retired account’s record while the account is disabled. Then reintroduce that slot and issue a fresh invitation. Review any obsolete DNS separately.
+- **Backup and recovery.** Protect the account state and gateway host keys. A stale backup can revive a pending invitation or lose an active binding. Reconcile all claims with their owners before accepting restored state. Preserve per-account isolation and ownership. The legacy shared server’s JSON files are a different storage format.
 
-## Checks
+## Checks and references
 
-Run `cargo test --locked --workspace` and `cargo clippy --locked --workspace --all-targets -- -D warnings` in the flake's development shell. `tuntun --dry-run node --enroll m15` previews the action without credentials or network. The tests cover authorization scope, stale invitations, concurrent claims, errors around publication, offline routes, legacy forwarding and the DNS provider boundary. See the Octofleet validation notes for the two-architecture boot test.
+Run `cargo test --locked --workspace` and `cargo clippy --locked --workspace --all-targets -- -D warnings` in the development environment. Repeat the live-session rehearsal at <https://github.com/cognivore/octofleet/blob/main/docs/lab.md>. The forced-command and verification contracts are documented at <https://man.openbsd.org/sshd.8> and <https://man.openbsd.org/ssh_config.5>. Credential loading is covered at <https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html>.
