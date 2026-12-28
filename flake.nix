@@ -123,6 +123,7 @@
       nixosModules = {
         default = nixosModule;
         tuntun-server = nixosModule;
+        tuntun-rack = import ./nix/rack-module.nix { inherit self; };
       };
       homeManagerModules = {
         default = homeManagerModule;
