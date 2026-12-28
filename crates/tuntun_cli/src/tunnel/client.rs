@@ -130,7 +130,15 @@ impl TunnelClient {
     }
 
     pub async fn serve(&self, identity: Identity) -> Result<()> {
-        let fingerprint = Fingerprint::from_hex(&self.config.server_pubkey_fingerprint)
+        if let crate::config::Peer::Rack(gateway) = &self.config.peer {
+            let tenant = TenantId::new(self.config.default_tenant.clone())?;
+            let mut ssh = gateway.connect(&identity, &tenant, &self.config.state_dir)?;
+            let transport = ssh.transport()?;
+            // Let systemd start the current generation at the next natural
+            // disconnect. Never restart a healthy SSH stream for an upgrade.
+            return self.connected(&identity,transport,&tenant,&mut BackoffState::new()).await;
+        }
+        let fingerprint = Fingerprint::from_hex(self.config.peer.tls_pin()?)
             .map_err(|e| anyhow!("parse server fingerprint: {e}"))?;
         let tls_config = Arc::new(build_pinned_client_config(fingerprint));
         let connector = TlsConnector::from(tls_config);
@@ -209,7 +217,12 @@ impl TunnelClient {
                 .await
                 .context("TLS handshake timed out")?
                 .context("TLS handshake")?;
+        self.connected(identity,tls_stream,tenant,backoff).await
+    }
 
+    async fn connected<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
+        &self, identity: &Identity, transport: T, tenant: &TenantId, backoff: &mut BackoffState,
+    ) -> Result<()> {
         // 3. Yamux client. We open the single outbound (control) stream
         // *before* moving the Connection into the driver task, so the driver
         // can own it exclusively and `poll_next_inbound` it forever. The
@@ -217,7 +230,7 @@ impl TunnelClient {
         // Connection to read/write — but the Connection must keep being
         // polled, otherwise nothing flows.
         let mut yamux_conn = YamuxConnection::new(
-            tunnel_transport(tls_stream),
+            tunnel_transport(transport),
             YamuxConfig::default(),
             Mode::Client,
         );

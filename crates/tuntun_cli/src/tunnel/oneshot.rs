@@ -164,7 +164,7 @@ async fn load_signing_key(cfg: &DaemonConfig) -> Result<SigningKey> {
 }
 
 async fn connect_tls(cfg: &DaemonConfig) -> Result<TlsStream<tokio::net::TcpStream>> {
-    let fingerprint = Fingerprint::from_hex(&cfg.server_pubkey_fingerprint)
+    let fingerprint = Fingerprint::from_hex(cfg.peer.tls_pin()?)
         .map_err(|e| anyhow!("parse server fingerprint: {e}"))?;
     let tls_config = Arc::new(build_pinned_client_config(fingerprint));
     let connector = TlsConnector::from(tls_config);

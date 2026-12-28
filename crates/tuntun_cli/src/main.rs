@@ -27,6 +27,7 @@ mod commands;
 mod config;
 mod nix_eval;
 mod node;
+mod rack;
 mod tls;
 mod tunnel;
 

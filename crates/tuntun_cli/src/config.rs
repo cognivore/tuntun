@@ -12,28 +12,38 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::rack::Gateway;
 use anyhow::{anyhow, Context, Result};
-use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone)]
+pub enum Peer {
+    Tls(String),
+    Rack(Gateway),
+}
+
+impl Peer {
+    pub fn tls_pin(&self) -> Result<&str> {
+        match self {
+            Self::Tls(pin) => Ok(pin),
+            Self::Rack(_) => Err(anyhow!("this rack endpoint supports only tuntun node")),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct DaemonConfig {
     pub server_host: String,
-    pub server_pubkey_fingerprint: String,
+    pub peer: Peer,
     pub default_tenant: String,
     /// Stable device identity. Empty means the primary `laptop-<tenant>`.
-    #[serde(default)]
     pub client_id: String,
     pub state_dir: PathBuf,
-    #[serde(default = "default_private_key_secret_name")]
     pub private_key_secret_name: String,
     /// Override the tuntun flake reference passed to `nix eval`. Defaults to
     /// the GitHub repo URL.
-    #[serde(default = "default_tuntun_flake_ref")]
     pub tuntun_flake_ref: String,
     /// Local TCP port the laptop's `sshd` listens on. The reverse-SSH bastion
     /// pipes inbound bastion connections here. Default 22.
-    #[serde(default = "default_ssh_local_port")]
     pub ssh_local_port: u16,
     /// Apex domain published by `tuntun-server` (e.g. `fere.me`). Required
     /// when `server_host` is an IP — otherwise we can't derive the
@@ -41,7 +51,6 @@ pub struct DaemonConfig {
     /// writes into the remote's `~/.ssh/tuntun.config`. The home-manager
     /// module sets it from `services.tuntun-cli.bastion.serverDomain`.
     /// Empty string means "infer from server_host" (best-effort).
-    #[serde(default)]
     pub server_domain: String,
 }
 
@@ -101,6 +110,7 @@ fn parse_minimal_toml(bytes: &[u8]) -> Result<DaemonConfig> {
             [
                 "server_host",
                 "server_pubkey_fingerprint",
+                "server_ssh_host_key",
                 "default_tenant",
                 "client_id",
                 "state_dir",
@@ -127,9 +137,22 @@ fn parse_minimal_toml(bytes: &[u8]) -> Result<DaemonConfig> {
             .ok_or_else(|| anyhow!("missing required field `{k}`"))
     };
 
+    let server_host = take("server_host")?;
+    let peer = match (
+        map.get("server_pubkey_fingerprint"),
+        map.get("server_ssh_host_key"),
+    ) {
+        (Some(pin), None) => Peer::Tls(pin.clone()),
+        (None, Some(key)) => Peer::Rack(Gateway::parse(&server_host, key)?),
+        _ => {
+            return Err(anyhow!(
+                "provide exactly one TLS fingerprint or rack SSH host key"
+            ))
+        }
+    };
     Ok(DaemonConfig {
-        server_host: take("server_host")?,
-        server_pubkey_fingerprint: take("server_pubkey_fingerprint")?,
+        server_host,
+        peer,
         default_tenant: take("default_tenant")?,
         client_id: map.get("client_id").cloned().unwrap_or_default(),
         state_dir: PathBuf::from(take("state_dir")?),
@@ -149,4 +172,28 @@ fn parse_minimal_toml(bytes: &[u8]) -> Result<DaemonConfig> {
             .unwrap_or_else(default_ssh_local_port),
         server_domain: map.get("server_domain").cloned().unwrap_or_default(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn transport_choice_is_explicit() -> Result<()> {
+        let parse = |s: &str| {
+            parse_minimal_toml(format!(
+            "server_host = \"192.0.2.35:22\"\nstate_dir = \"/run/node\"\ndefault_tenant = \"togepi\"\n{s}"
+        ).as_bytes())
+        };
+        let key = ssh_key::PublicKey::from(ssh_key::public::Ed25519PublicKey([4; 32]))
+            .to_openssh()
+            .unwrap();
+        let rack = format!("server_ssh_host_key = \"{key}\"");
+        let desktop = "server_pubkey_fingerprint = \"sha256:fixture\"";
+        assert!(parse("").is_err());
+        assert!(parse(&format!("{rack}\n{desktop}")).is_err());
+        assert!(parse(&format!("{rack}\n{rack}")).is_err());
+        assert!(parse(&rack)?.peer.tls_pin().is_err());
+        assert_eq!(parse(desktop)?.peer.tls_pin()?, "sha256:fixture");
+        Ok(())
+    }
 }
