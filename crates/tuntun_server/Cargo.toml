@@ -51,6 +51,7 @@ clap = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 ed25519-dalek = { workspace = true }
+ssh-key = { version = "0.6", default-features = false, features = ["alloc", "ed25519"] }
 sha2 = { workspace = true }
 rand = { workspace = true }
 subtle = { workspace = true }

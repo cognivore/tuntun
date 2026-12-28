@@ -2411,6 +2411,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "ssh-key",
  "subtle",
  "thiserror 1.0.69",
  "tokio",

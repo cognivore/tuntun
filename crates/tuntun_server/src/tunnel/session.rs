@@ -908,13 +908,13 @@ async fn authorize(
         return match response {
             ControlFrame::EnrollV1(proof) => {
                 let outcome = enrollment::claim(
-                    cfg.state_dir.clone(), tenant.clone(), slot.clone(), nonce, proof,
+                    enrollment::Files::Shared(cfg.state_dir.clone()), tenant.clone(), slot.clone(), nonce, proof,
                 ).await?;
                 tracing::info!(%tenant, %slot, ?outcome, "rack enrollment");
                 Ok(outcome != Decision::Denied)
             }
             ControlFrame::AuthResponse(auth) => {
-                let active = enrollment::active(cfg.state_dir.clone(), tenant.clone(), slot.clone()).await?;
+                let active = enrollment::active(enrollment::Files::Shared(cfg.state_dir.clone()), tenant.clone(), slot.clone()).await?;
                 Ok(active.is_some_and(|node| {
                     auth.public_key == node.tunnel_key &&
                     verify_tunnel_signature(&[node.tunnel_key], &nonce, tenant, &auth.signature).is_ok()

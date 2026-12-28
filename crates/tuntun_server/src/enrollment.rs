@@ -74,26 +74,94 @@ trait Storage {
     ) -> Result<T>;
 }
 
-#[derive(Debug)]
-struct Files<'a>(&'a Path);
+#[derive(Clone, Debug)]
+pub enum Files {
+    Shared(PathBuf),
+    Account(PathBuf),
+}
 
-impl Storage for Files<'_> {
+impl Files {
+    fn dir(&self) -> &Path {
+        match self {
+            Self::Shared(dir) | Self::Account(dir) => dir,
+        }
+    }
+
+    fn path(&self, tenant: &TenantId) -> PathBuf {
+        match self {
+            Self::Shared(dir) => dir.join(format!("enrollment-{tenant}.json")),
+            Self::Account(dir) => dir.join("authorized_keys"),
+        }
+    }
+
+    // The public record and the effective OpenSSH key are ONE rename.
+    // A lost acknowledgement can be retried with the permanent key.
+    fn encode(&self, record: RecordV1) -> Result<Vec<u8>> {
+        let line = if matches!(self, Self::Account(_)) {
+            let key = match &record.binding {
+                Binding::Pending { .. } => record.invitation,
+                Binding::Active { node, .. } => node.tunnel_key,
+            };
+            let key = ssh_key::PublicKey::from(ssh_key::public::Ed25519PublicKey(key.0))
+                .to_openssh()
+                .map_err(|e| anyhow::anyhow!("encode the rack transport public key ({e})"))?;
+            Some(format!(
+                "restrict,command=\"/etc/tuntun-rack/bin/tuntun-server rack worker {}\" {key}\n",
+                record.tenant
+            ))
+        } else {
+            None
+        };
+        let record = serde_json::to_vec(&Record::V1(record)).context("encode enrollment")?;
+        Ok(match line {
+            Some(line) => [
+                b"#tuntun-rack-v1 ".as_slice(),
+                &record,
+                b"\n",
+                line.as_bytes(),
+            ]
+            .concat(),
+            None => record,
+        })
+    }
+
+    fn decode(&self, bytes: &[u8]) -> Result<RecordV1> {
+        let json = match self {
+            Self::Shared(_) => bytes,
+            Self::Account(_) => bytes
+                .strip_prefix(b"#tuntun-rack-v1 ")
+                .and_then(|rest| rest.split(|b| *b == b'\n').next())
+                .context("expected a versioned rack account record")?,
+        };
+        let Record::V1(record) =
+            serde_json::from_slice(json).context("invalid enrollment record")?;
+        if matches!(self, Self::Account(_)) {
+            ensure!(
+                self.encode(record.clone())? == bytes,
+                "the transport key or forced command disagrees with its enrollment record"
+            );
+        }
+        Ok(record)
+    }
+}
+
+impl Storage for Files {
     fn transaction<T>(
         &self,
         target: Target<'_>,
         decide: impl FnOnce(Option<RecordV1>) -> Result<(T, Change)>,
     ) -> Result<T> {
-        let dir = File::open(self.0).context("open Tuntun state directory")?;
+        let dir = File::open(self.dir()).context("open Tuntun state directory")?;
         dir.try_lock()
             .context("enrollment is busy, retry the same operation")?;
-        let path = self.0.join(format!("enrollment-{}.json", target.tenant));
-        let current = load(&path, target)?;
+        let path = self.path(target.tenant);
+        let current = load(self, target)?;
         let (out, next) = decide(current)?;
         if matches!(next, Change::NoWrite) {
             return Ok(out);
         }
         if let Change::Publish(next) = next {
-            let bytes = serde_json::to_vec(&Record::V1(next)).context("encode enrollment")?;
+            let bytes = self.encode(next)?;
             ensure!(
                 bytes.len() as u64 <= MAX_RECORD,
                 "enrollment exceeds the storage limit"
@@ -118,7 +186,8 @@ impl Storage for Files<'_> {
     }
 }
 
-fn load(path: &Path, target: Target<'_>) -> Result<Option<RecordV1>> {
+fn load(files: &Files, target: Target<'_>) -> Result<Option<RecordV1>> {
+    let path = files.path(target.tenant);
     let mut bytes = Vec::new();
     match File::open(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -132,7 +201,7 @@ fn load(path: &Path, target: Target<'_>) -> Result<Option<RecordV1>> {
         bytes.len() as u64 <= MAX_RECORD,
         "oversized enrollment record"
     );
-    let Record::V1(record) = serde_json::from_slice(&bytes).context("invalid enrollment record")?;
+    let record = files.decode(&bytes)?;
     ensure!(
         &record.tenant == target.tenant && &record.slot == target.slot,
         "stored enrollment belongs to another tenant or slot"
@@ -239,14 +308,17 @@ pub async fn invite(config: Option<&Path>, tenant: &TenantId, slot: &Slot) -> Re
         tenants.tenant(tenant)?.enrollment_slot.as_ref() == Some(slot),
         "tenant and slot must match the configured rack"
     );
+    issue(&Files::Shared(cfg.state_dir), tenant, slot)
+}
+
+pub fn issue(files: &Files, tenant: &TenantId, slot: &Slot) -> Result<()> {
+    ensure!(
+        !std::io::stdout().is_terminal(),
+        "use the private writer pipe for invitations"
+    );
     let key = SigningKey::generate(&mut OsRng);
     let public = Ed25519PublicKey(key.verifying_key().to_bytes());
-    provision(
-        &Files(&cfg.state_dir),
-        &SystemClock,
-        Target { tenant, slot },
-        public,
-    )?;
+    provision(files, &SystemClock, Target { tenant, slot }, public)?;
     let mut out = std::io::stdout().lock();
     let bytes = Zeroizing::new(key.to_bytes());
     writeln!(out, "OCTOFLEET-V1 {tenant} {slot}")
@@ -258,7 +330,7 @@ pub async fn invite(config: Option<&Path>, tenant: &TenantId, slot: &Slot) -> Re
 }
 
 pub async fn claim(
-    dir: PathBuf,
+    files: Files,
     tenant: TenantId,
     slot: Slot,
     nonce: Nonce,
@@ -269,20 +341,19 @@ pub async fn claim(
             tenant: &tenant,
             slot: &slot,
         };
-        admit(&Files(&dir), &SystemClock, target, &nonce, &proof)
+        admit(&files, &SystemClock, target, &nonce, &proof)
     })
     .await
     .context("enrollment worker stopped")?
 }
 
-pub async fn active(dir: PathBuf, tenant: TenantId, slot: Slot) -> Result<Option<Node>> {
+pub async fn active(files: Files, tenant: TenantId, slot: Slot) -> Result<Option<Node>> {
     tokio::task::spawn_blocking(move || {
-        let path = dir.join(format!("enrollment-{tenant}.json"));
         let target = Target {
             tenant: &tenant,
             slot: &slot,
         };
-        match load(&path, target)?.map(|r| r.binding) {
+        match load(&files, target)?.map(|r| r.binding) {
             Some(Binding::Active { node, .. }) => Ok(Some(node)),
             None | Some(Binding::Pending { .. }) => Ok(None),
         }
@@ -328,7 +399,7 @@ pub async fn access(config: Option<&Path>) -> Result<()> {
         .enrollment_slot
         .clone()
         .context("outside the rack")?;
-    let node = active(cfg.state_dir, tenant.clone(), slot)
+    let node = active(Files::Shared(cfg.state_dir), tenant.clone(), slot)
         .await?
         .context("machine has not enrolled")?;
     match request {

@@ -41,9 +41,71 @@ fn proof(target: Target<'_>, grant: u8, device: u8, nonce: &Nonce) -> Enrollment
 }
 
 #[tokio::test]
+async fn the_ssh_key_and_binding_change_in_one_publication() -> Result<()> {
+    let dir = Dir::new()?;
+    let store = Files::Account(dir.0.clone());
+    let tenant = TenantId::new("togepi")?;
+    let slot = Slot::new("m15")?;
+    let target = Target {
+        tenant: &tenant,
+        slot: &slot,
+    };
+    let clock = FixedClock::new(Timestamp::from_seconds(100));
+    let expected = |seed| {
+        let k = ssh_key::PublicKey::from(ssh_key::public::Ed25519PublicKey(public(seed).0));
+        format!(
+            "restrict,command=\"/etc/tuntun-rack/bin/tuntun-server rack worker togepi\" {}\n",
+            k.to_openssh().unwrap()
+        )
+    };
+    let path = dir.0.join("authorized_keys");
+    provision(&store, &clock, target, public(1))?;
+    let pending = fs::read_to_string(&path)?;
+    assert!(pending.ends_with(&expected(1)));
+    assert_eq!(pending.lines().count(), 2);
+    let nonce = Nonce([9; 32]);
+    let try_device = |id| {
+        admit(
+            &store,
+            &clock,
+            target,
+            &nonce,
+            &proof(target, 1, id, &nonce),
+        )
+    };
+    assert_eq!(try_device(2)?, Decision::Enrolled);
+    let published = fs::read_to_string(&path)?;
+    assert!(published.ends_with(&expected(2)));
+    assert!(!published.contains(&expected(1)));
+    assert_eq!(try_device(2)?, Decision::Confirmed);
+    assert_eq!(try_device(3)?, Decision::Denied);
+    assert!(provision(&store, &clock, target, public(3)).is_err());
+    assert_eq!(fs::read_to_string(&path)?, published);
+    assert_eq!(
+        active(store.clone(), tenant.clone(), slot.clone())
+            .await?
+            .unwrap()
+            .tunnel_key,
+        public(2)
+    );
+    for bad in [
+        published.replace(&expected(2), &expected(1)),
+        format!("{published}{}", expected(3)),
+        published.replace("restrict,", ""),
+        published.replace("rack-v1", "rack-v2"),
+    ] {
+        fs::write(&path, &bad)?;
+        assert!(load(&store, target).is_err());
+        assert!(provision(&store, &clock, target, public(4)).is_err());
+        assert_eq!(fs::read_to_string(&path)?, bad);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn only_latest_grant_works_and_only_its_first_device_survives_restart() -> Result<()> {
     let dir = Dir::new()?;
-    let db = Files(&dir.0);
+    let db = Files::Shared(dir.0.clone());
     let tenant = TenantId::new("mew")?;
     let slot = Slot::new("m15")?;
     let target = Target {
@@ -69,9 +131,11 @@ async fn only_latest_grant_works_and_only_its_first_device_survives_restart() ->
     assert_eq!(try_claim(2, 3)?, Decision::Denied);
     clock.set(Timestamp::from_seconds(100) + LIFE);
     assert_eq!(try_claim(2, 3)?, Decision::Denied);
-    assert!(active(dir.0.clone(), tenant.clone(), slot.clone())
-        .await?
-        .is_none());
+    assert!(
+        active(Files::Shared(dir.0.clone()), tenant.clone(), slot.clone())
+            .await?
+            .is_none()
+    );
     provision(&db, &clock, target, public(4))?;
     let wrong = Slot::new("m17")?;
     let other = Target {
@@ -91,18 +155,20 @@ async fn only_latest_grant_works_and_only_its_first_device_survives_restart() ->
     );
     assert_eq!(try_claim(4, 5)?, Decision::Denied);
     assert!(provision(&db, &clock, target, public(6)).is_err());
-    let stored = active(dir.0.clone(), tenant.clone(), slot)
+    let stored = active(Files::Shared(dir.0.clone()), tenant.clone(), slot)
         .await?
         .context("lost active node")?;
     assert_eq!(stored.tunnel_key, public(3));
-    assert!(active(dir.0.clone(), tenant, wrong).await.is_err());
+    assert!(active(Files::Shared(dir.0.clone()), tenant, wrong)
+        .await
+        .is_err());
     Ok(())
 }
 
 #[test]
 fn two_concurrent_devices_cannot_replace_each_other() -> Result<()> {
     let dir = Dir::new()?;
-    let db = Files(&dir.0);
+    let db = Files::Shared(dir.0.clone());
     let target = Target {
         tenant: &TenantId::new("mew")?,
         slot: &Slot::new("m15")?,
@@ -173,7 +239,7 @@ fn unreadable_or_future_state_never_reopens_a_slot() -> Result<()> {
     let clock = FixedClock::new(Timestamp::from_seconds(100));
     for bytes in [b"{".to_vec(), br#"{"V2":{}}"#.to_vec(), vec![b' '; 8193]] {
         fs::write(&path, &bytes)?;
-        assert!(provision(&Files(&dir.0), &clock, target, public(1)).is_err());
+        assert!(provision(&Files::Shared(dir.0.clone()), &clock, target, public(1)).is_err());
         assert_eq!(fs::read(&path)?, bytes);
     }
     Ok(())
