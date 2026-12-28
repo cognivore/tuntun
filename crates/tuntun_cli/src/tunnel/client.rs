@@ -327,6 +327,16 @@ impl TunnelClient {
             return Err(anyhow!("expected AuthResult, got {auth_result:?}"));
         };
         if !auth_result.ok {
+            if identity.enrollment() {
+                return Err(anyhow!(
+                    "enrollment for {tenant} was refused. The invitation was retained. Check its seven-day expiry, the declared slot and the current binding on the gateway"
+                ));
+            }
+            if identity.ssh_only() {
+                return Err(anyhow!(
+                    "the gateway declined the permanent key for {tenant}. No tunnel opened. Check the enrollment record before changing the device"
+                ));
+            }
             return Err(anyhow!(
                 "auth denied: {}",
                 auth_result.message.unwrap_or_default()

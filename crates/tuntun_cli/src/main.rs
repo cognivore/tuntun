@@ -180,8 +180,18 @@ fn main() -> ExitCode {
             }
             Command::Status => commands::status::run(cli.config.as_deref()).await,
             Command::Daemon => commands::daemon::run(cli.config.as_deref()).await,
+            Command::Node { enroll } if cli.dry_run => {
+                if let Some(slot) = enroll {
+                    println!("Would enroll slot {slot} if a pending invitation exists.");
+                } else {
+                    println!("Would serve only reverse SSH on a systemd-managed node.");
+                }
+                println!("Preview only. No credentials read and no connection attempted.");
+                Ok(())
+            }
             Command::Node { enroll } => {
-                node::run(cli.config.as_deref(), enroll, &adapters::node::NodeCredentials::systemd()?).await
+                let credentials = adapters::node::NodeCredentials::systemd()?;
+                node::run(cli.config.as_deref(), enroll, &credentials).await
             }
             Command::Logs { lines } => commands::logs::run(cli.config.as_deref(), lines).await,
             Command::Login { tenant } => {
