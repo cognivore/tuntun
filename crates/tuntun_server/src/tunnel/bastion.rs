@@ -38,6 +38,13 @@ use crate::tunnel::per_service_listener::{OpenStreamRequest, OpenStreamSubject};
 /// generous slack for `tenant=` and the trailing newline.
 const HEADER_MAX_BYTES: usize = 256;
 
+// This prelude is private to the co-deployed rack SSH helper. The original
+// tenant= protocol is byte-transparent and never receives these bytes.
+pub const RACK_HEADER: &str = "rack-v1=";
+pub const NO_ROUTE: u8 = 0;
+pub const READY: u8 = 1;
+pub const BUSY: u8 = 2;
+
 /// Run the bastion unix-socket listener forever.
 ///
 /// Removes any stale socket file at `path` first, then binds and accepts
@@ -105,14 +112,27 @@ async fn handle_connection(mut sock: UnixStream, registry: Arc<Registry>) -> Res
     .await
     .context("bastion header timed out")?
     .context("read header")?;
-    let tenant_str = header
-        .strip_prefix("tenant=")
-        .ok_or_else(|| anyhow!("bastion header missing tenant= prefix: {header:?}"))?;
+    let (tenant_str, rack) = if let Some(name) = header.strip_prefix(RACK_HEADER) {
+        (name, true)
+    } else {
+        (
+            header
+                .strip_prefix("tenant=")
+                .context("unknown bastion header")?,
+            false,
+        )
+    };
     let tenant = TenantId::new(tenant_str.to_string())
         .map_err(|e| anyhow!("bastion header tenant id invalid: {e}"))?;
 
     // 2. Look up the connected client for that tenant.
     let Some(client) = registry.lookup_by_tenant(&tenant).await else {
+        if rack {
+            sock.write_u8(NO_ROUTE)
+                .await
+                .context("report offline node")?;
+            return Ok(());
+        }
         // Politely tell the helper we have nothing to forward to. The
         // helper's stdin is the bastion's ssh client, which will see EOF.
         let _ = sock
@@ -123,17 +143,28 @@ async fn handle_connection(mut sock: UnixStream, registry: Arc<Registry>) -> Res
     };
 
     // 3. Forward as a builtin SSH stream.
+    let Ok(permit) = client.stream_tx.try_reserve() else {
+        if rack {
+            sock.write_u8(BUSY)
+                .await
+                .context("report unavailable tunnel")?;
+        }
+        return Err(anyhow!(
+            "tenant {tenant} tunnel unavailable while dispatching bastion stream"
+        ));
+    };
+    if rack {
+        sock.write_u8(READY)
+            .await
+            .context("confirm available tunnel")?;
+    }
     let (ack_tx, ack_rx) = oneshot::channel();
     let request = OpenStreamRequest {
         subject: OpenStreamSubject::Builtin(BuiltinService::Ssh),
         inbound: Box::new(sock),
         ack: ack_tx,
     };
-    if client.stream_tx.try_send(request).is_err() {
-        return Err(anyhow!(
-            "tenant {tenant} session closed while dispatching bastion stream"
-        ));
-    }
+    permit.send(request);
 
     match ack_rx.await {
         Ok(Ok(())) => Ok(()),
@@ -160,4 +191,61 @@ async fn read_header_line(sock: &mut UnixStream) -> Result<String> {
     }
     let s = String::from_utf8(buf).map_err(|e| anyhow!("bastion header is not utf-8: {e}"))?;
     Ok(s.trim_end_matches('\r').to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry::ClientRecord;
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+    use tuntun_core::TunnelClientId;
+
+    #[tokio::test]
+    async fn only_the_new_protocol_gets_a_route_status_before_ssh() -> Result<()> {
+        let registry = Arc::new(Registry::new());
+        let (mut peer, sock) = UnixStream::pair()?;
+        peer.write_all(b"rack-v1=mew\n").await?;
+        handle_connection(sock, registry.clone()).await?;
+        assert_eq!(peer.read_u8().await?, NO_ROUTE);
+
+        let (tx, mut rx) = mpsc::channel(1);
+        registry
+            .upsert_client(ClientRecord {
+                client_id: TunnelClientId::new("laptop-mew")?,
+                tenant: TenantId::new("mew")?,
+                stream_tx: tx.clone(),
+                cancelled: CancellationToken::new(),
+                projects: std::collections::BTreeMap::new(),
+            })
+            .await;
+        let hold = tx.try_reserve().expect("available dispatch slot");
+        let (mut peer, sock) = UnixStream::pair()?;
+        peer.write_all(b"rack-v1=mew\n").await?;
+        assert!(handle_connection(sock, registry.clone()).await.is_err());
+        assert_eq!(peer.read_u8().await?, BUSY);
+        drop(hold);
+
+        for (header, expect_status) in [("tenant=mew\n", false), ("rack-v1=mew\n", true)] {
+            let (mut peer, sock) = UnixStream::pair()?;
+            peer.write_all(format!("{header}client").as_bytes()).await?;
+            let task = tokio::spawn(handle_connection(sock, registry.clone()));
+            let mut stream = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+                .await?
+                .context("missing SSH dispatch")?;
+            let mut request = [0; 6];
+            stream.inbound.read_exact(&mut request).await?;
+            assert_eq!(&request, b"client");
+            stream.inbound.write_all(b"SSH").await?;
+            if expect_status {
+                assert_eq!(peer.read_u8().await?, READY);
+            }
+            let mut response = [0; 3];
+            peer.read_exact(&mut response).await?;
+            assert_eq!(&response, b"SSH");
+            stream.ack.send(Ok(())).expect("bastion still waiting");
+            task.await??;
+        }
+        Ok(())
+    }
 }

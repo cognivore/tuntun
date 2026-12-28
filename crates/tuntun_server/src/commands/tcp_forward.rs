@@ -18,36 +18,63 @@
 use std::path::Path;
 
 use anyhow::{anyhow, Context, Result};
-use tokio::io::{AsyncWriteExt, BufWriter};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
 use tokio::net::UnixStream;
 
 use tuntun_core::TenantId;
 
 use crate::config::ServerConfig;
+use crate::tunnel::bastion;
 
 pub async fn run(config: Option<&Path>, tenant: &str) -> Result<()> {
     // Validate the tenant id. We don't trust argv even though the bastion
     // wrote it: a misconfigured authorized_keys line would otherwise let a
     // tenant hijack another's tunnel.
-    let tenant = TenantId::new(tenant.to_string())
-        .map_err(|e| anyhow!("invalid tenant id: {e}"))?;
+    let tenant =
+        TenantId::new(tenant.to_string()).map_err(|e| anyhow!("invalid tenant id: {e}"))?;
 
     let cfg = ServerConfig::load(config).await?;
-    let socket = cfg.bastion_socket.clone();
-
-    let sock = UnixStream::connect(&socket)
-        .await
-        .with_context(|| format!("connect bastion socket {}", socket.display()))?;
-    let (mut sock_read, sock_write) = sock.into_split();
-    let mut sock_write = BufWriter::new(sock_write);
-
-    // Send the header line first.
-    let header = format!("tenant={tenant}\n");
-    sock_write
-        .write_all(header.as_bytes())
+    let mut sock = open(&cfg.bastion_socket).await?;
+    sock.write_all(format!("tenant={tenant}\n").as_bytes())
         .await
         .context("write bastion header")?;
-    sock_write.flush().await.context("flush bastion header")?;
+    forward(sock).await
+}
+
+async fn open(socket: &Path) -> Result<UnixStream> {
+    UnixStream::connect(socket)
+        .await
+        .with_context(|| format!("connect bastion socket {}", socket.display()))
+}
+
+pub async fn rack(socket: &Path, tenant: &TenantId) -> Result<()> {
+    let mut sock = open(socket).await?;
+    // Do not start a blocking read from OpenSSH stdin if the destination
+    // is offline. The runtime would wait for that task during shutdown.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        sock.write_all(format!("{}{tenant}\n", bastion::RACK_HEADER).as_bytes())
+            .await?;
+        sock.read_u8().await
+    })
+    .await
+    .context("bastion route check timed out")?
+    .context("bastion did not confirm a route")
+    .and_then(|status| match status {
+        bastion::READY => Ok(()),
+        bastion::NO_ROUTE => Err(anyhow!(
+            "{tenant} is enrolled but offline. Check disk unlock, network and tuntun-node."
+        )),
+        bastion::BUSY => Err(anyhow!("the tunnel to {tenant} is busy. Retry shortly.")),
+        _ => Err(anyhow!(
+            "unsupported bastion reply. Check the gateway generation."
+        )),
+    })?;
+    forward(sock).await
+}
+
+async fn forward(sock: UnixStream) -> Result<()> {
+    let (mut sock_read, sock_write) = sock.into_split();
+    let mut sock_write = BufWriter::new(sock_write);
 
     // Pipe stdio in both directions concurrently. We cannot use
     // `tokio::io::copy_bidirectional` here because stdin/stdout are *not* a

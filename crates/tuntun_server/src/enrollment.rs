@@ -336,6 +336,6 @@ pub async fn access(config: Option<&Path>) -> Result<()> {
             println!("ssh.{t}.{domain} {}", node.host_key);
             Ok(())
         }
-        Access::Connect(t) => crate::commands::tcp_forward::run(config, t.as_str()).await,
+        Access::Connect(t) => crate::commands::tcp_forward::rack(&cfg.bastion_socket, &t).await,
     }
 }
