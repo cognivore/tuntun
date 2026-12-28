@@ -8,6 +8,32 @@
 
 use std::fmt::Write as _;
 
+#[test]
+fn enrollment_only_appends_to_protocol_one() {
+    use tuntun_core::enrollment::{Enrollment, HostKey, Node, Slot};
+    let legacy = encode_frame(&ControlFrame::ControlOnly).expect("old tag");
+    assert_eq!(legacy, [1, 0, 0, 0, 22]);
+    let frame = ControlFrame::EnrollV1(Box::new(Enrollment {
+        node: Node {
+            slot: Slot::new("m15").expect("valid slot"),
+            tunnel_key: Ed25519PublicKey([1; 32]),
+            host_key: HostKey::new(format!(
+                "ssh-mldsa44-ed25519 AAAAE3NzaC1tbGRzYTQ0LWVkMjU1MTkAAAVA{}",
+                "A".repeat(1792)
+            ))
+            .expect("synthetic host key"),
+        },
+        device_proof: Ed25519Signature([2; 64]),
+        invitation_proof: Ed25519Signature([3; 64]),
+    }));
+    let wire = encode_frame(&frame).expect("encode enrollment");
+    assert_eq!(wire[4], 23);
+    assert_eq!(
+        decode_frame(&wire).expect("decode enrollment"),
+        (frame, wire.len())
+    );
+}
+
 use serde_bytes::ByteBuf;
 
 use tuntun_core::{

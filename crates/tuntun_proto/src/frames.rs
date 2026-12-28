@@ -96,6 +96,10 @@ pub enum ControlFrame {
     /// Authenticated management session. Does not publish a tunnel or replace
     /// the tenant's laptop. The server acknowledges with empty `Registered`.
     ControlOnly,
+
+    /// A new device answers AuthChallenge with two proofs. Old clients
+    /// continue to use AuthResponse. Success uses the normal AuthResult.
+    EnrollV1(Box<tuntun_core::enrollment::Enrollment>),
 }
 
 // ---------------------------------------------------------------------------

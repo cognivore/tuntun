@@ -15,6 +15,7 @@
 
 pub mod crypto;
 pub mod dns;
+pub mod enrollment;
 pub mod error;
 pub mod http;
 pub mod id;

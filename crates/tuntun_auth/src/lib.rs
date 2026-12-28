@@ -15,6 +15,7 @@
 //! particularly rules 1, 5, and 7.
 
 pub mod cookie;
+pub mod enrollment;
 pub mod password;
 pub mod rate_limit;
 pub mod session;
