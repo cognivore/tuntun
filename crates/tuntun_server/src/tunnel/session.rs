@@ -53,6 +53,8 @@ use tuntun_proto::{
 use crate::caddy_supervisor::CaddySupervisor;
 use crate::config::{ServerConfig, TenantsFileEntry};
 use crate::enrollment::{self, Decision};
+use crate::rack::Account;
+use crate::tunnel::bastion;
 use crate::registry::{ClientRecord, ProjectRecord, Registry, ServiceRecord};
 use crate::tls::TlsAcceptorHandle;
 use crate::tunnel::per_service_listener::{
@@ -82,6 +84,39 @@ pub async fn handle_connection(
         .await
         .context("TLS accept timed out")?
         .with_context(|| format!("tls accept from {peer}"))?;
+    serve(tls_stream, peer.to_string(), registry, Endpoint::Shared { config, supervisor }).await
+}
+
+#[derive(Clone)]
+enum Endpoint {
+    Shared { config: Arc<ServerConfig>, supervisor: Arc<CaddySupervisor> },
+    Account(Arc<Account>),
+}
+
+impl Endpoint {
+    async fn publish(&self, registry: &Registry) -> Result<()> {
+        if let Self::Shared { config, supervisor } = self {
+            render_and_reload_caddy(supervisor, config, registry).await?;
+        }
+        Ok(())
+    }
+}
+
+pub async fn rack(account: Account) -> Result<()> {
+    // OpenSSH has already authenticated this restricted forced command.
+    // Tuntun still challenges the device and checks the exact account.
+    let duplex = tokio::io::join(tokio::io::stdin(),tokio::io::stdout());
+    serve(duplex, format!("SSH account {}",account.tenant), Arc::new(Registry::new()),
+        Endpoint::Account(Arc::new(account))).await
+}
+
+async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static>(
+    transport: S, peer: String, registry: Arc<Registry>, endpoint: Endpoint,
+) -> Result<()> {
+    let (domain, state) = match &endpoint {
+        Endpoint::Shared {config, ..} => (config.domain.clone(), config.state_dir.clone()),
+        Endpoint::Account(account) => (account.domain.to_string(), account.home()),
+    };
 
     // 2. Yamux server connection. We give exclusive ownership to a single
     // driver task that interleaves three things in one `poll_fn`:
@@ -99,7 +134,7 @@ pub async fn handle_connection(
     // becomes its own record and TCP segment; buffering until yamux's flush
     // sends the frame as one.
     let mut yamux_conn = YamuxConnection::new(
-        BufWriter::new(tls_stream).compat(),
+        BufWriter::new(transport).compat(),
         YamuxConfig::default(),
         Mode::Server,
     );
@@ -206,7 +241,7 @@ pub async fn handle_connection(
     // Reply Welcome.
     let welcome = ControlFrame::Welcome(WelcomeFrame {
         protocol_version: PROTOCOL_VERSION,
-        server_id: format!("tuntun-server-{}", config.domain),
+        server_id: format!("tuntun-server-{domain}"),
         software_version: SOFTWARE_VERSION.to_string(),
     });
     write_frame(&mut control, &welcome).await?;
@@ -217,11 +252,21 @@ pub async fn handle_connection(
     write_frame(&mut control, &challenge).await?;
 
     let response = read_one_frame(&mut control, &mut control_inbox).await?;
-    let tenants = config.load_tenants().await.context("load tunnel policy")?;
-    let entry = tenants.tenant(&tenant)?;
+    let (entry, files) = match &endpoint {
+        Endpoint::Shared {config, ..} => {
+            let tenants = config.load_tenants().await.context("load tunnel policy")?;
+            (tenants.tenant(&tenant)?.clone(), enrollment::Files::Shared(state.clone()))
+        }
+        Endpoint::Account(account) => {
+            anyhow::ensure!(tenant == account.tenant, "tunnel tenant differs from the SSH account");
+            (TenantsFileEntry {
+                enrollment_slot: Some(account.slot.clone()), authorized_keys: vec![], mosh_ports: None,
+            }, account.files())
+        }
+    };
     let machine = entry.enrollment_slot.is_some();
     let enrolling = matches!(response, ControlFrame::EnrollV1(_));
-    let auth_ok = authorize(&config, entry, &tenant, &client_id, nonce, response).await?;
+    let auth_ok = authorize(files, &entry, &tenant, &client_id, nonce, response).await?;
     let result_frame = ControlFrame::AuthResult(AuthResultFrame {
         ok: auth_ok,
         message: if auth_ok {
@@ -262,7 +307,7 @@ pub async fn handle_connection(
             rx,
             tx,
             tenant,
-            config.state_dir.clone(),
+            state,
             false,
         )
         .await;
@@ -311,7 +356,7 @@ pub async fn handle_connection(
                 "{}.{}.{}",
                 svc.subdomain.as_str(),
                 tenant.as_str(),
-                config.domain
+                domain
             );
             let fqdn =
                 Fqdn::new(fqdn_str.clone()).map_err(|e| anyhow!("derive fqdn {fqdn_str}: {e}"))?;
@@ -365,7 +410,15 @@ pub async fn handle_connection(
     };
     // All listeners are bound before publication. Every later exit runs
     // cleanup; dropping the task set cancels the driver, listeners and pumps.
-    registry.upsert_client(client_record.clone()).await;
+    let _owner = if let Endpoint::Account(account) = &endpoint {
+        let route = bastion::bind_rack(&account.socket()).await?;
+        registry.upsert_client(client_record.clone()).await;
+        tasks.spawn(bastion::accept(route.listener,registry.clone()));
+        Some(route.owner)
+    } else {
+        registry.upsert_client(client_record.clone()).await;
+        None
+    };
     let result = async {
         write_frame(
             &mut control,
@@ -379,22 +432,20 @@ pub async fn handle_connection(
         tasks.spawn(stream_opener(open_tx, stream_rx, control_tx.clone()));
         // Caddy is independent of the SSH control channel; a slow reload
         // must not stop heartbeats or accepting reverse SSH streams.
-        let supervisor_reload = supervisor.clone();
-        let config_reload = config.clone();
+        let publisher = endpoint.clone();
         let registry_reload = registry.clone();
         let _reload = AbortOnDropHandle::new(tokio::spawn(async move {
             if machine {
                 return;
             }
-            if let Err(error) =
-                render_and_reload_caddy(&supervisor_reload, &config_reload, &registry_reload).await
+            if let Err(error) = publisher.publish(&registry_reload).await
             {
                 tracing::error!(error = ?error, "Caddy publication failed");
             }
         }));
         tokio::select! {
             result = control_loop(&mut control, &mut control_inbox, control_rx,
-                control_tx, tenant, config.state_dir.clone(), machine) => result,
+                control_tx, tenant, state, machine) => result,
             () = client_record.cancelled.cancelled() => Ok(()),
             result = tasks.join_next() => {
                 result.context("session task set unexpectedly empty")?
@@ -409,7 +460,7 @@ pub async fn handle_connection(
     if machine {
         return result;
     }
-    if let Err(error) = render_and_reload_caddy(&supervisor, &config, &registry).await {
+    if let Err(error) = endpoint.publish(&registry).await {
         tracing::error!(error = ?error, client_id = %client_id, "Caddy cleanup failed");
     }
     result
@@ -894,7 +945,7 @@ where
 }
 
 async fn authorize(
-    cfg: &ServerConfig,
+    files: enrollment::Files,
     entry: &TenantsFileEntry,
     tenant: &TenantId,
     client: &TunnelClientId,
@@ -908,13 +959,13 @@ async fn authorize(
         return match response {
             ControlFrame::EnrollV1(proof) => {
                 let outcome = enrollment::claim(
-                    enrollment::Files::Shared(cfg.state_dir.clone()), tenant.clone(), slot.clone(), nonce, proof,
+                    files, tenant.clone(), slot.clone(), nonce, proof,
                 ).await?;
                 tracing::info!(%tenant, %slot, ?outcome, "rack enrollment");
                 Ok(outcome != Decision::Denied)
             }
             ControlFrame::AuthResponse(auth) => {
-                let active = enrollment::active(enrollment::Files::Shared(cfg.state_dir.clone()), tenant.clone(), slot.clone()).await?;
+                let active = enrollment::active(files, tenant.clone(), slot.clone()).await?;
                 Ok(active.is_some_and(|node| {
                     auth.public_key == node.tunnel_key &&
                     verify_tunnel_signature(&[node.tunnel_key], &nonce, tenant, &auth.signature).is_ok()
@@ -940,7 +991,7 @@ async fn authorize(
 async fn render_and_reload_caddy(
     supervisor: &CaddySupervisor,
     cfg: &ServerConfig,
-    registry: &Arc<Registry>,
+    registry: &Registry,
 ) -> Result<()> {
     let _publication = registry.publication.lock().await;
     let services = registry.snapshot_services().await;

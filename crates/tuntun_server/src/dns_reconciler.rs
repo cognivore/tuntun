@@ -29,6 +29,48 @@ mod tests;
 const DEFAULT_TTL: u32 = 300;
 const DEFAULT_PERIOD: Duration = Duration::from_secs(5 * 60);
 
+/// The rack owns only exact SSH names. Never publish a wildcard or
+/// replace an existing mapping on a shared domain.
+pub async fn rack<H: HttpPort>(dns: &PorkbunDns<H>, policy: &crate::rack::Policy) -> Result<()> {
+    let mut faults = Vec::new();
+    for tenant in policy.tenants() {
+        let spec = DnsRecordSpec {
+            apex: policy.domain.clone(),
+            name: DnsName::new(format!("ssh.{tenant}"))?,
+            ttl: Ttl::new(DEFAULT_TTL)?,
+            content: DnsRecordContent::A { ip: policy.address },
+        };
+        let result: Result<()> = async {
+            let records = dns
+                .list_records_for(&spec.apex, &spec.name, spec.content.kind())
+                .await
+                .context("lookup failed, no change attempted")?;
+            match records.as_slice() {
+                [] => {
+                    dns.create_record(&spec)
+                        .await
+                        .context("creation unconfirmed, check the DNS provider before retrying")?;
+                    Ok(())
+                }
+                [r] if r.name == spec.name && r.apex == spec.apex && r.content == spec.content => {
+                    Ok(())
+                }
+                _ => Err(anyhow!(
+                    "conflicting DNS records left unchanged, review ownership"
+                )),
+            }
+        }
+        .await;
+        if let Err(e) = result {
+            faults.push(e.context(format!("DNS for {}.{}", spec.name, spec.apex)));
+        }
+    }
+    if !faults.is_empty() {
+        return Err(anyhow::Error::new(Incomplete(faults)));
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 pub struct Reconciler<H: HttpPort + 'static> {
     config: Arc<ServerConfig>,

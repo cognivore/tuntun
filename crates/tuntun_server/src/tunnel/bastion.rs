@@ -66,6 +66,40 @@ pub async fn run_listener(path: PathBuf, registry: Arc<Registry>) -> Result<()> 
         .with_context(|| format!("bind bastion socket {}", path.display()))?;
     set_socket_perms(&path).await?;
     tracing::info!("ssh bastion listener on {}", path.display());
+    accept(listener, registry).await
+}
+
+/// One active worker per authenticated rack account. The lock outlives
+/// this listener and all of its streams. A second process cannot unlink
+/// a live route, even while it prepares a different software generation.
+pub struct Route {
+    pub listener: UnixListener,
+    pub owner: std::fs::File,
+}
+
+pub async fn bind_rack(path: &Path) -> Result<Route> {
+    let lock = path.with_extension("lock");
+    let owner = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock)
+        .context("open rack route lock")?;
+    owner
+        .try_lock()
+        .context("an existing worker owns this rack route; retry after disconnect")?;
+    match tokio::fs::remove_file(path).await {
+        Ok(()) => (),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e).context("remove stale rack socket"),
+    }
+    let listener = UnixListener::bind(path).context("bind private rack SSH socket")?;
+    set_socket_perms(path).await?;
+    Ok(Route { listener, owner })
+}
+
+pub async fn accept(listener: UnixListener, registry: Arc<Registry>) -> Result<()> {
     let slots = Arc::new(tokio::sync::Semaphore::new(128));
 
     loop {
@@ -200,6 +234,28 @@ mod tests {
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
     use tuntun_core::TunnelClientId;
+
+    #[tokio::test]
+    async fn later_workers_cannot_remove_a_live_transport() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("route-{}", rand::random::<u64>()));
+        std::fs::create_dir(&dir)?;
+        let socket = dir.join("route");
+        let old = bind_rack(&socket).await?;
+        let mut client = UnixStream::connect(&socket).await?;
+        let (mut peer, _) = old.listener.accept().await?;
+        let error = bind_rack(&socket)
+            .await
+            .err()
+            .context("duplicate worker unexpectedly won")?;
+        assert!(error.to_string().contains("existing worker"));
+        client.write_all(b"x").await?;
+        assert_eq!(peer.read_u8().await?, b'x');
+        let _another = UnixStream::connect(&socket).await?;
+        drop(old);
+        let _new = bind_rack(&socket).await?;
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn only_the_new_protocol_gets_a_route_status_before_ssh() -> Result<()> {

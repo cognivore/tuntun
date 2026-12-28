@@ -48,7 +48,20 @@ async fn open(socket: &Path) -> Result<UnixStream> {
 }
 
 pub async fn rack(socket: &Path, tenant: &TenantId) -> Result<()> {
-    let mut sock = open(socket).await?;
+    let mut sock = match UnixStream::connect(socket).await {
+        Ok(sock) => sock,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+            ) =>
+        {
+            return Err(anyhow!(
+                "{tenant} is enrolled but offline ({e}). Check disk unlock, Wi-Fi and tuntun-node."
+            ))
+        }
+        Err(e) => return Err(e).context("connect the rack SSH route"),
+    };
     // Do not start a blocking read from OpenSSH stdin if the destination
     // is offline. The runtime would wait for that task during shutdown.
     tokio::time::timeout(std::time::Duration::from_secs(5), async {

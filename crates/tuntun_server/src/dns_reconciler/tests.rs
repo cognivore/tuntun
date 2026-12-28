@@ -73,6 +73,32 @@ fn record(label: &str) -> serde_json::Value {
 }
 
 #[tokio::test]
+async fn isolated_rack_only_creates_missing_exact_names() -> Result<()> {
+    let f = Fixture::new()?;
+    let policy = crate::rack::Policy::parse(br#"{"version":1,"address":"192.0.2.35","domain":"lab.invalid","hosts":[{"name":"togepi","slot":"m15"},{"name":"electabuzz","slot":"m17"}]}"#)?;
+    f.current("ssh.togepi");
+    f.http()
+        .push_json_response(200, &json!({"status":"SUCCESS","records":[]}));
+    f.http()
+        .push_json_response(200, &json!({"status":"SUCCESS","id":3}));
+    rack(&f.sync.dns, &policy).await?;
+    let requests = f.http().requests();
+    assert_eq!(requests.len(), 3);
+    let body: serde_json::Value = serde_json::from_slice(&requests[2].body)?;
+    assert_eq!(body["name"], "ssh.electabuzz");
+    let mut conflict = record("ssh.togepi");
+    conflict["content"] = json!("192.0.2.42");
+    f.http()
+        .push_json_response(200, &json!({"status":"SUCCESS","records":[conflict]}));
+    f.http()
+        .push_json_response(503, &json!({"message":"private"}));
+    let err = rack(&f.sync.dns, &policy).await.unwrap_err().to_string();
+    assert!(err.contains("conflicting DNS") && err.contains("503") && !err.contains("private"));
+    assert_eq!(f.http().requests().len(), 5);
+    Ok(())
+}
+
+#[tokio::test]
 async fn create_only_missing_rack_names_before_the_first_connection() -> Result<()> {
     let f = Fixture::new()?;
     f.current("auth");

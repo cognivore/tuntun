@@ -27,6 +27,7 @@ mod commands;
 mod config;
 mod dns_reconciler;
 mod enrollment;
+mod rack;
 mod registry;
 mod tls;
 mod tunnel;
@@ -56,6 +57,11 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// SSH-owned rack workers and enrollment commands.
+    Rack {
+        #[command(subcommand)]
+        action: rack::Action,
+    },
     /// Run the server daemon (foreground, sd_notify-aware).
     Run,
 
@@ -118,6 +124,7 @@ fn main() -> ExitCode {
 
     let result: Result<()> = runtime.block_on(async move {
         match cli.command {
+            Command::Rack { action } => rack::run(cli.config.as_deref(), action).await,
             Command::Run => commands::run::run(cli.config.as_deref()).await,
             Command::PrintConfig => commands::print_config::run(cli.config.as_deref()).await,
             Command::ReconcileDns => commands::reconcile_dns::run(cli.config.as_deref()).await,
@@ -131,6 +138,9 @@ fn main() -> ExitCode {
         }
     });
 
+    // A closed rack transport can leave a blocking stdin read. The
+    // owning process is finished. Never stall a failed SSH handshake.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(1));
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -153,7 +163,12 @@ fn init_tracing(verbosity: u8) -> Result<()> {
 
     tracing_subscriber::registry()
         .with(filter)
-        .with(fmt::layer().with_target(false).with_writer(std::io::stderr).json())
+        .with(
+            fmt::layer()
+                .with_target(false)
+                .with_writer(std::io::stderr)
+                .json(),
+        )
         .try_init()
         .map_err(|e| anyhow::anyhow!("init tracing: {e}"))
 }
