@@ -6,7 +6,7 @@
 //!
 //! Porkbun has no domain-wide listing endpoint, so this reconciler queries
 //! per `(name, kind)` via [`PorkbunDns::list_records_for`], then runs the
-//! pure planner [`tuntun_dns::plan_dns_reconciliation`] over the aggregated
+//! pure planner [`tuntun_dns::plan_dns_reconciliation`] over each confirmed
 //! observation. Deletes are not emitted: we don't track which records are
 //! tuntun-owned vs user-managed, so removing them is unsafe.
 
@@ -15,15 +15,16 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 
-use tuntun_core::{
-    DnsName, DnsPort, DnsRecord, DnsRecordContent, DnsRecordSpec, Domain, HttpPort, Ttl,
-};
+use tuntun_core::{DnsName, DnsPort, DnsRecordContent, DnsRecordSpec, Domain, HttpPort, Ttl};
 use tuntun_dns::PorkbunDns;
 
 use crate::config::ServerConfig;
 use crate::registry::Registry;
+
+#[cfg(test)]
+mod tests;
 
 const DEFAULT_TTL: u32 = 300;
 const DEFAULT_PERIOD: Duration = Duration::from_secs(5 * 60);
@@ -96,59 +97,56 @@ impl<H: HttpPort + 'static> Reconciler<H> {
         Ok(out)
     }
 
-    pub async fn reconcile_once(&self) -> Result<()> {
-        let desired = self.desired().await?;
-
-        let mut observed: Vec<DnsRecord> = Vec::with_capacity(desired.len());
-        for spec in &desired {
-            match self
-                .dns
-                .list_records_for(&spec.apex, &spec.name, spec.content.kind())
-                .await
-            {
-                Ok(records) => observed.extend(records),
-                Err(e) => tracing::debug!(
-                    "list_records_for {}/{} {}: {e}",
-                    spec.apex,
-                    spec.name,
-                    spec.content.kind()
-                ),
-            }
-        }
-
-        let actions = tuntun_dns::plan_dns_reconciliation(&desired, &observed);
-        tracing::info!(
-            "dns reconcile: {} desired, {} observed, {} actions",
-            desired.len(),
-            observed.len(),
-            actions.len()
+    async fn reconcile_record(&self, spec: &DnsRecordSpec) -> Result<()> {
+        let kind = spec.content.kind();
+        let observed = self
+            .dns
+            .list_records_for(&spec.apex, &spec.name, kind)
+            .await
+            .context("lookup failed, no DNS write attempted for this name")?;
+        anyhow::ensure!(
+            observed.len() <= 1
+                && observed.iter().all(|record| {
+                    record.apex == spec.apex
+                        && record.name == spec.name
+                        && record.content.kind() == kind
+                }),
+            "ambiguous DNS lookup ({} records), refusing to replace or duplicate a mapping",
+            observed.len()
         );
-
+        let actions = tuntun_dns::plan_dns_reconciliation(std::slice::from_ref(spec), &observed);
         for action in actions {
             match action {
                 tuntun_dns::DnsAction::Create(spec) => {
-                    if let Err(e) = self.dns.create_record(&spec).await {
-                        tracing::warn!(
-                            "create_record {}/{}: {e}",
-                            spec.apex,
-                            spec.name
-                        );
-                    }
+                    self.dns
+                        .create_record(&spec)
+                        .await
+                        .context("creation unconfirmed, recheck the provider before retrying")?;
                 }
                 tuntun_dns::DnsAction::Update(spec) => {
-                    if let Err(e) = self.dns.update_record(&spec).await {
-                        tracing::warn!(
-                            "update_record {}/{}: {e}",
-                            spec.apex,
-                            spec.name
-                        );
-                    }
+                    self.dns
+                        .update_record(&spec)
+                        .await
+                        .context("update unconfirmed, recheck the provider before retrying")?;
                 }
                 // Skip Delete: see module docstring.
                 tuntun_dns::DnsAction::Delete { .. } | tuntun_dns::DnsAction::NoOp(_) => {}
             }
         }
 
+        Ok(())
+    }
+
+    pub async fn reconcile_once(&self) -> Result<()> {
+        let mut faults = Vec::new();
+        for spec in self.desired().await? {
+            if let Err(error) = self.reconcile_record(&spec).await {
+                faults.push(error.context(format!("DNS for {}.{}", spec.name, spec.apex)));
+            }
+        }
+        if !faults.is_empty() {
+            return Err(anyhow::Error::new(Incomplete(faults)));
+        }
         Ok(())
     }
 
@@ -162,3 +160,18 @@ impl<H: HttpPort + 'static> Reconciler<H> {
         }
     }
 }
+
+#[derive(Debug)]
+struct Incomplete(Vec<anyhow::Error>);
+
+impl std::fmt::Display for Incomplete {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DNS incomplete for {} name(s)", self.0.len())?;
+        for issue in &self.0 {
+            write!(f, ". {issue:#}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for Incomplete {}

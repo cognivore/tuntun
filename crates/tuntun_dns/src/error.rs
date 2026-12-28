@@ -53,13 +53,22 @@ impl DnsError {
 impl From<DnsError> for CoreError {
     fn from(e: DnsError) -> Self {
         match e {
-            DnsError::HttpStatus { status, body } => {
-                CoreError::upstream("porkbun", format!("HTTP {status}: {body}"))
+            // Provider-controlled text can quote the credential-bearing
+            // request. Only project the operation's permitted evidence.
+            DnsError::HttpStatus { status, .. } => {
+                CoreError::upstream("porkbun", format!("HTTP {status}"))
             }
-            DnsError::Decode(m) => CoreError::upstream("porkbun", format!("decode: {m}")),
-            DnsError::Api(m) => CoreError::upstream("porkbun", m),
-            DnsError::InvalidField { field, reason } => {
-                CoreError::dns(format!("invalid {field}: {reason}"))
+            DnsError::Decode(_) => CoreError::upstream("porkbun", "invalid provider response"),
+            DnsError::Api(message) => {
+                let reason = if message.eq_ignore_ascii_case("invalid api key") {
+                    "invalid api key"
+                } else {
+                    "provider refused the request"
+                };
+                CoreError::upstream("porkbun", reason)
+            }
+            DnsError::InvalidField { field, .. } => {
+                CoreError::dns(format!("invalid provider field {field}"))
             }
             DnsError::NotFound => CoreError::not_found("dns_record", "porkbun"),
         }
@@ -80,6 +89,7 @@ mod tests {
         let s = format!("{core}");
         assert!(s.contains("porkbun"));
         assert!(s.contains("503"));
+        assert!(!s.contains("boom"));
     }
 
     #[test]
@@ -87,6 +97,7 @@ mod tests {
         let e = DnsError::Api("nope".into());
         let core: CoreError = e.into();
         assert!(matches!(core, CoreError::Upstream { kind: "porkbun", .. }));
+        assert!(!core.to_string().contains("nope"));
     }
 
     #[test]
