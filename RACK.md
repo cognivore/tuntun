@@ -2,9 +2,17 @@
 
 _AI-generated text by GPT-6. Reasoning effort was unavailable from the harness._
 
+AI-assisted deployment update by GPT-6.3-Astra with persistent reasoning.
+
+Updated in OMFP thread: 01MB4S1MXYZV8Y08K4VTH707JZ
+
 Each laptop has one restricted SSH account on the existing gateway. A connection starts its own Tuntun worker. Publishing a compatible worker, adding a laptop or issuing an invitation leaves existing sessions running. The shared Tuntun service, its TLS endpoint and its desktop bastion have their own configuration and lifetime.
 
-Use the `tuntun-rack` NixOS module with <https://github.com/cognivore/octofleet> and the gateway configuration at <https://github.com/cognivore/permanent-vacation/tree/rack/octofleet/fleet/rack>. The base `tuntun-aws` system alone has no rack accounts. Keep the extended system in service once the rack is enabled.
+Use the `tuntun-rack` NixOS module with <https://github.com/cognivore/octofleet> and the gateway configuration at <https://github.com/cognivore/permanent-vacation/tree/main/fleet/rack>. The base `tuntun-aws` system alone has no rack accounts. Keep the extended system in service once the rack is enabled.
+
+The rack uses separate revisions for the shared server and the per-session worker. Read the two pins in Permanent Vacation’s `fleet/rack/flake.lock` and compare the running system and boot profile before any change. A Git merge does not change those pins or grant a new device access. An installer can list a machine that the live gateway has yet to admit.
+
+The accounts here are for fleet management. Organic Compute uses a separate login through Dune for each owner. Its program and handoff instructions are at <https://github.com/cognivore/permanent-vacation/tree/main/fleet/rack/organic>.
 
 ## Who can do what
 
