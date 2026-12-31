@@ -43,7 +43,9 @@ use tuntun_caddy::{
     AuthEndpointConfig, AuthPolicy as CaddyAuthPolicy, CaddyInput, GlobalConfig, LoginSiteConfig,
     ServiceSite,
 };
-use tuntun_core::{Ed25519PublicKey, Fqdn, Nonce, ProjectId, ServiceName, ServicePort, TenantId, TunnelClientId};
+use tuntun_core::{
+    Ed25519PublicKey, Fqdn, Nonce, ProjectId, ServiceName, ServicePort, TenantId, TunnelClientId,
+};
 use tuntun_proto::{
     encode_frame, AuthChallengeFrame, AuthPolicy as ProtoAuthPolicy, AuthResultFrame,
     BlessKeyAckFrame, BlessingEntry, BlessingsListFrame, ControlFrame, FrameBuffer, PongFrame,
@@ -54,9 +56,9 @@ use crate::caddy_supervisor::CaddySupervisor;
 use crate::config::{ServerConfig, TenantsFileEntry};
 use crate::enrollment::{self, Decision};
 use crate::rack::Account;
-use crate::tunnel::bastion;
 use crate::registry::{ClientRecord, ProjectRecord, Registry, ServiceRecord};
 use crate::tls::TlsAcceptorHandle;
+use crate::tunnel::bastion;
 use crate::tunnel::per_service_listener::{
     build_stream_open, build_stream_open_builtin, pump_stream, run_listener, OpenStreamRequest,
     OpenStreamSubject,
@@ -84,12 +86,21 @@ pub async fn handle_connection(
         .await
         .context("TLS accept timed out")?
         .with_context(|| format!("tls accept from {peer}"))?;
-    serve(tls_stream, peer.to_string(), registry, Endpoint::Shared { config, supervisor }).await
+    serve(
+        tls_stream,
+        peer.to_string(),
+        registry,
+        Endpoint::Shared { config, supervisor },
+    )
+    .await
 }
 
 #[derive(Clone)]
 enum Endpoint {
-    Shared { config: Arc<ServerConfig>, supervisor: Arc<CaddySupervisor> },
+    Shared {
+        config: Arc<ServerConfig>,
+        supervisor: Arc<CaddySupervisor>,
+    },
     Account(Arc<Account>),
 }
 
@@ -105,16 +116,24 @@ impl Endpoint {
 pub async fn rack(account: Account) -> Result<()> {
     // OpenSSH has already authenticated this restricted forced command.
     // Tuntun still challenges the device and checks the exact account.
-    let duplex = tokio::io::join(tokio::io::stdin(),tokio::io::stdout());
-    serve(duplex, format!("SSH account {}",account.tenant), Arc::new(Registry::new()),
-        Endpoint::Account(Arc::new(account))).await
+    let duplex = tokio::io::join(tokio::io::stdin(), tokio::io::stdout());
+    serve(
+        duplex,
+        format!("SSH account {}", account.tenant),
+        Arc::new(Registry::new()),
+        Endpoint::Account(Arc::new(account)),
+    )
+    .await
 }
 
 async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static>(
-    transport: S, peer: String, registry: Arc<Registry>, endpoint: Endpoint,
+    transport: S,
+    peer: String,
+    registry: Arc<Registry>,
+    endpoint: Endpoint,
 ) -> Result<()> {
     let (domain, state) = match &endpoint {
-        Endpoint::Shared {config, ..} => (config.domain.clone(), config.state_dir.clone()),
+        Endpoint::Shared { config, .. } => (config.domain.clone(), config.state_dir.clone()),
         Endpoint::Account(account) => (account.domain.to_string(), account.home()),
     };
 
@@ -253,15 +272,26 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 
 
     let response = read_one_frame(&mut control, &mut control_inbox).await?;
     let (entry, files) = match &endpoint {
-        Endpoint::Shared {config, ..} => {
+        Endpoint::Shared { config, .. } => {
             let tenants = config.load_tenants().await.context("load tunnel policy")?;
-            (tenants.tenant(&tenant)?.clone(), enrollment::Files::Shared(state.clone()))
+            (
+                tenants.tenant(&tenant)?.clone(),
+                enrollment::Files::Shared(state.clone()),
+            )
         }
         Endpoint::Account(account) => {
-            anyhow::ensure!(tenant == account.tenant, "tunnel tenant differs from the SSH account");
-            (TenantsFileEntry {
-                enrollment_slot: Some(account.slot.clone()), authorized_keys: vec![], mosh_ports: None,
-            }, account.files())
+            anyhow::ensure!(
+                tenant == account.tenant,
+                "tunnel tenant differs from the SSH account"
+            );
+            (
+                TenantsFileEntry {
+                    enrollment_slot: Some(account.slot.clone()),
+                    authorized_keys: vec![],
+                    mosh_ports: None,
+                },
+                account.files(),
+            )
         }
     };
     let machine = entry.enrollment_slot.is_some();
@@ -288,7 +318,10 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 
     let register_frame = read_one_frame(&mut control, &mut control_inbox).await?;
     if enrolling {
         // The claim handshake never opens a tunnel or management session.
-        anyhow::ensure!(register_frame == ControlFrame::ControlOnly, "expected end of enrollment");
+        anyhow::ensure!(
+            register_frame == ControlFrame::ControlOnly,
+            "expected end of enrollment"
+        );
         return Ok(());
     }
     if register_frame == ControlFrame::ControlOnly {
@@ -315,8 +348,10 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 
     let ControlFrame::Register(register) = register_frame else {
         return Err(anyhow!("expected Register, got {register_frame:?}"));
     };
-    anyhow::ensure!(!machine || register.projects.is_empty(),
-        "enrolled machines permit only reverse SSH");
+    anyhow::ensure!(
+        !machine || register.projects.is_empty(),
+        "enrolled machines permit only reverse SSH"
+    );
 
     // Allocate ports and build records.
     let mut allocations: Vec<ServiceAllocation> = Vec::new();
@@ -352,12 +387,7 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 
             // Schema: <subdomain>.<tenant>.<domain> — the tenant is part of
             // the public hostname, so two tenants on the same server can each
             // declare a service called "blog" without conflict.
-            let fqdn_str = format!(
-                "{}.{}.{}",
-                svc.subdomain.as_str(),
-                tenant.as_str(),
-                domain
-            );
+            let fqdn_str = format!("{}.{}.{}", svc.subdomain.as_str(), tenant.as_str(), domain);
             let fqdn =
                 Fqdn::new(fqdn_str.clone()).map_err(|e| anyhow!("derive fqdn {fqdn_str}: {e}"))?;
 
@@ -413,7 +443,7 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 
     let _owner = if let Endpoint::Account(account) = &endpoint {
         let route = bastion::bind_rack(&account.socket()).await?;
         registry.upsert_client(client_record.clone()).await;
-        tasks.spawn(bastion::accept(route.listener,registry.clone()));
+        tasks.spawn(bastion::accept(route.listener, registry.clone()));
         Some(route.owner)
     } else {
         registry.upsert_client(client_record.clone()).await;
@@ -438,8 +468,7 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 
             if machine {
                 return;
             }
-            if let Err(error) = publisher.publish(&registry_reload).await
-            {
+            if let Err(error) = publisher.publish(&registry_reload).await {
                 tracing::error!(error = ?error, "Caddy publication failed");
             }
         }));
@@ -958,17 +987,22 @@ async fn authorize(
         }
         return match response {
             ControlFrame::EnrollV1(proof) => {
-                let outcome = enrollment::claim(
-                    files, tenant.clone(), slot.clone(), nonce, proof,
-                ).await?;
+                let outcome =
+                    enrollment::claim(files, tenant.clone(), slot.clone(), nonce, proof).await?;
                 tracing::info!(%tenant, %slot, ?outcome, "rack enrollment");
                 Ok(outcome != Decision::Denied)
             }
             ControlFrame::AuthResponse(auth) => {
                 let active = enrollment::active(files, tenant.clone(), slot.clone()).await?;
                 Ok(active.is_some_and(|node| {
-                    auth.public_key == node.tunnel_key &&
-                    verify_tunnel_signature(&[node.tunnel_key], &nonce, tenant, &auth.signature).is_ok()
+                    auth.public_key == node.tunnel_key
+                        && verify_tunnel_signature(
+                            &[node.tunnel_key],
+                            &nonce,
+                            tenant,
+                            &auth.signature,
+                        )
+                        .is_ok()
                 }))
             }
             _ => Ok(false),

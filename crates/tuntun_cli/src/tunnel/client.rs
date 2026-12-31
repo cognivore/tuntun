@@ -24,13 +24,13 @@ use tuntun_proto::heartbeat::Heartbeat;
 use yamux::{Config as YamuxConfig, Connection as YamuxConnection, Mode};
 
 use tuntun_core::{
-    Fingerprint, LocalPort, MoshPort, ProjectId, SecretKey,
-    SecretPort, ServiceName, TenantId, TunnelClientId,
+    Fingerprint, LocalPort, MoshPort, ProjectId, SecretKey, SecretPort, ServiceName, TenantId,
+    TunnelClientId,
 };
 use tuntun_proto::{
-    encode_datagram, encode_frame, BuiltinService, ControlFrame, DatagramBuffer,
-    FrameBuffer, HelloFrame, ProjectRegistration, RegisterFrame, ServiceRegistration,
-    MAX_DATAGRAM_LEN, PROTOCOL_VERSION,
+    encode_datagram, encode_frame, BuiltinService, ControlFrame, DatagramBuffer, FrameBuffer,
+    HelloFrame, ProjectRegistration, RegisterFrame, ServiceRegistration, MAX_DATAGRAM_LEN,
+    PROTOCOL_VERSION,
 };
 
 use crate::adapters::secret::RageveilSecrets;
@@ -136,7 +136,9 @@ impl TunnelClient {
             let transport = ssh.transport()?;
             // Let systemd start the current generation at the next natural
             // disconnect. Never restart a healthy SSH stream for an upgrade.
-            return self.connected(&identity,transport,&tenant,&mut BackoffState::new()).await;
+            return self
+                .connected(&identity, transport, &tenant, &mut BackoffState::new())
+                .await;
         }
         let fingerprint = Fingerprint::from_hex(self.config.peer.tls_pin()?)
             .map_err(|e| anyhow!("parse server fingerprint: {e}"))?;
@@ -150,7 +152,9 @@ impl TunnelClient {
         if identity.enrollment() {
             // systemd owns retry and deletion of the on-disk ticket. A lost
             // reply leaves it in place for the same permanent key to retry.
-            return self.run_session(&identity, &connector, &tenant, &mut backoff).await;
+            return self
+                .run_session(&identity, &connector, &tenant, &mut backoff)
+                .await;
         }
         loop {
             match self
@@ -217,11 +221,15 @@ impl TunnelClient {
                 .await
                 .context("TLS handshake timed out")?
                 .context("TLS handshake")?;
-        self.connected(identity,tls_stream,tenant,backoff).await
+        self.connected(identity, tls_stream, tenant, backoff).await
     }
 
     async fn connected<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
-        &self, identity: &Identity, transport: T, tenant: &TenantId, backoff: &mut BackoffState,
+        &self,
+        identity: &Identity,
+        transport: T,
+        tenant: &TenantId,
+        backoff: &mut BackoffState,
     ) -> Result<()> {
         // 3. Yamux client. We open the single outbound (control) stream
         // *before* moving the Connection into the driver task, so the driver
@@ -367,7 +375,10 @@ impl TunnelClient {
         // change retains a permit and forces another registration.
         let _ = tokio::time::timeout(Duration::ZERO, self.projects_changed.notified()).await;
         let snapshot = self.projects.read().await.clone();
-        anyhow::ensure!(!identity.ssh_only() || snapshot.projects.is_empty(), "node cannot publish projects");
+        anyhow::ensure!(
+            !identity.ssh_only() || snapshot.projects.is_empty(),
+            "node cannot publish projects"
+        );
         let (register_frame, routing_seed) = build_register_frame(&snapshot)?;
         let register = ControlFrame::Register(register_frame);
         write_frame(&mut control, &register).await?;
@@ -725,16 +736,28 @@ mod tests {
         let (mut control, mut peer) = tokio::io::duplex(4096);
         let routing = Arc::new(Mutex::new(StreamRouting::default()));
         let ssh = LocalPort::new(22)?;
-        let udp = BuiltinService::Mosh { port: MoshPort::new(60000)? };
+        let udp = BuiltinService::Mosh {
+            port: MoshPort::new(60000)?,
+        };
         for (stream_id, kind) in [(2, BuiltinService::Ssh), (4, udp)] {
             let open = tuntun_proto::StreamOpenBuiltinFrame { stream_id, kind };
             write_frame(&mut peer, &ControlFrame::StreamOpenBuiltin(open)).await?;
         }
         let error = run_control_loop(
-            &mut control, &mut FrameBuffer::new(), BTreeMap::new(), ssh, true, routing.clone()
-        ).await.expect_err("node must reject UDP");
+            &mut control,
+            &mut FrameBuffer::new(),
+            BTreeMap::new(),
+            ssh,
+            true,
+            routing.clone(),
+        )
+        .await
+        .expect_err("node must reject UDP");
         assert!(error.to_string().contains("declined a UDP stream"));
-        assert_eq!(routing.lock().await.map, BTreeMap::from([(2, LocalRoute::Tcp(ssh))]));
+        assert_eq!(
+            routing.lock().await.map,
+            BTreeMap::from([(2, LocalRoute::Tcp(ssh))])
+        );
         Ok(())
     }
 

@@ -26,10 +26,7 @@ pub enum DnsError {
 
     /// A field returned by Porkbun could not be coerced into a tuntun newtype.
     #[error("porkbun returned invalid {field}: {reason}")]
-    InvalidField {
-        field: &'static str,
-        reason: String,
-    },
+    InvalidField { field: &'static str, reason: String },
 
     /// Caller asked us to delete a record that is not present.
     #[error("dns record not found")]
@@ -96,7 +93,13 @@ mod tests {
     fn maps_api_error() {
         let e = DnsError::Api("nope".into());
         let core: CoreError = e.into();
-        assert!(matches!(core, CoreError::Upstream { kind: "porkbun", .. }));
+        assert!(matches!(
+            core,
+            CoreError::Upstream {
+                kind: "porkbun",
+                ..
+            }
+        ));
         assert!(!core.to_string().contains("nope"));
     }
 

@@ -87,7 +87,10 @@ impl<'de> Deserialize<'de> for MoshPortRange {
 
 impl TenantsFile {
     pub fn tenant(&self, tenant: &TenantId) -> Result<&TenantsFileEntry> {
-        let entry = self.0.get(tenant.as_str()).context("tenant is not configured")?;
+        let entry = self
+            .0
+            .get(tenant.as_str())
+            .context("tenant is not configured")?;
         anyhow::ensure!(
             entry.enrollment_slot.is_none()
                 || (entry.authorized_keys.is_empty() && entry.mosh_ports.is_none()),
